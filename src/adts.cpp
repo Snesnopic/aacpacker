@@ -3,9 +3,13 @@
 #include "bitstream.hpp"
 
 #include <algorithm>
-#include <array>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <string>
+#include <system_error>
 #include <vector>
 
 namespace aacpacker::detail {
@@ -33,7 +37,8 @@ std::size_t skip_id3v2(const uint8_t* data, std::size_t size) {
     std::size_t pos = 0;
     while (pos + 10 <= size && data[pos] == 'I' && data[pos + 1] == 'D' && data[pos + 2] == '3') {
         if (data[pos + 3] == 0xFF || data[pos + 4] == 0xFF) break;
-        if ((data[pos + 6] | data[pos + 7] | data[pos + 8] | data[pos + 9]) & 0x80u) break;
+        if (((static_cast<unsigned>(data[pos + 6]) | static_cast<unsigned>(data[pos + 7]) |
+              static_cast<unsigned>(data[pos + 8]) | static_cast<unsigned>(data[pos + 9])) & 0x80u) != 0u) break;
         const std::size_t tag_len =
             (static_cast<std::size_t>(data[pos + 6]) << 21u) |
             (static_cast<std::size_t>(data[pos + 7]) << 14u) |
@@ -75,9 +80,10 @@ bool parse_adts_header(const uint8_t* p, std::size_t avail, AdtsFrameRef& ref, s
     if (avail < 7) return false;
     if (p[0] != 0xFFu || (p[1] & 0xF6u) != 0xF0u) return false;
     const bool protection_absent = (p[1] & 1u) != 0;
-    const int profile = static_cast<int>((p[2] >> 6u) & 3u);
-    const int sf_idx = static_cast<int>((p[2] >> 2u) & 0xFu);
-    const int chan_cfg = static_cast<int>(((p[2] & 1u) << 2u) | ((p[3] >> 6u) & 3u));
+    const int profile = static_cast<int>((static_cast<unsigned>(p[2]) >> 6u) & 3u);
+    const int sf_idx = static_cast<int>((static_cast<unsigned>(p[2]) >> 2u) & 0xFu);
+    const int chan_cfg = static_cast<int>(((static_cast<unsigned>(p[2]) & 1u) << 2u) |
+                                          ((static_cast<unsigned>(p[3]) >> 6u) & 3u));
     const std::size_t frame_len =
         (static_cast<std::size_t>(p[3] & 3u) << 11u) |
         (static_cast<std::size_t>(p[4]) << 3u) |
@@ -193,7 +199,8 @@ bool is_adts_file(const std::filesystem::path& path) {
             in.seekg(static_cast<std::streamoff>(tag_pos));
             in.read(reinterpret_cast<char*>(hdr.data()), 10);
             if (in.gcount() != 10 || std::memcmp(hdr.data(), "ID3", 3) != 0) break;
-            if ((hdr[6] | hdr[7] | hdr[8] | hdr[9]) & 0x80u) return false;
+            if (((static_cast<unsigned>(hdr[6]) | static_cast<unsigned>(hdr[7]) |
+                  static_cast<unsigned>(hdr[8]) | static_cast<unsigned>(hdr[9])) & 0x80u) != 0u) return false;
             const std::size_t tag_len =
                 (static_cast<std::size_t>(hdr[6]) << 21u) |
                 (static_cast<std::size_t>(hdr[7]) << 14u) |
@@ -310,7 +317,7 @@ bool pack_adts_file(const std::filesystem::path& input,
                     out_frames[i].assign(fptr, fptr + f.frame_len);
                     continue;
                 }
-                cand[7] = static_cast<uint8_t>((new_crc >> 8u) & 0xFFu);
+                cand[7] = static_cast<uint8_t>((static_cast<unsigned>(new_crc) >> 8u) & 0xFFu);
                 cand[8] = static_cast<uint8_t>(new_crc & 0xFFu);
             }
             std::memcpy(cand.data() + new_hdr_len, fr.data.data(), fr.data.size());

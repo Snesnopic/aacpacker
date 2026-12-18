@@ -1,4 +1,5 @@
-#pragma once
+#ifndef AACPACKER_TABLES_HPP
+#define AACPACKER_TABLES_HPP
 #include <cstdint>
 
 namespace aacpacker::tables {
@@ -490,3 +491,5 @@ static constexpr uint32_t kSampleRates[13] = {
 };
 
 } // namespace aacpacker::tables
+
+#endif // AACPACKER_TABLES_HPP

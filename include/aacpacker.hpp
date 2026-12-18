@@ -11,12 +11,12 @@
 
 namespace aacpacker {
 
-enum class MessageLevel { info, warning, error };
+enum class MessageLevel : uint8_t { info, warning, error };
 
 using MessageSink = std::function<void(MessageLevel, std::string_view)>;
 using ParallelFor = std::function<void(std::size_t, const std::function<void(std::size_t)>&)>;
 
-enum class ContainerFormat { unknown, adts, isobmff };
+enum class ContainerFormat : uint8_t { unknown, adts, isobmff };
 
 struct Config {
     unsigned max_threads = 0;

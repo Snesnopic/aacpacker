@@ -24,7 +24,7 @@ struct HuffTrie {
             const uint32_t code = static_cast<uint32_t>(codes[s]);
             const int len = static_cast<int>(bits[s]);
             for (int i = len - 1; i >= 0; --i) {
-                const int b = static_cast<int>((code >> i) & 1u);
+                const int b = static_cast<int>((code >> static_cast<unsigned>(i)) & 1u);
                 if (nodes[static_cast<std::size_t>(cur)].child[b] < 0) {
                     nodes[static_cast<std::size_t>(cur)].child[b] = static_cast<int>(nodes.size());
                     nodes.emplace_back();
@@ -73,7 +73,7 @@ public:
         uint32_t v = 0;
         for (int i = 0; i < n; ++i) {
             const std::size_t p = pos++;
-            const uint32_t bit = static_cast<uint32_t>((data[p >> 3u] >> (7u - (p & 7u))) & 1u);
+            const uint32_t bit = (static_cast<uint32_t>(data[p >> 3u]) >> (7u - (p & 7u))) & 1u;
             v = (v << 1u) | bit;
         }
         return v;
@@ -85,7 +85,7 @@ public:
             return 0;
         }
         const std::size_t p = pos++;
-        return static_cast<uint32_t>((data[p >> 3u] >> (7u - (p & 7u))) & 1u);
+        return (static_cast<uint32_t>(data[p >> 3u]) >> (7u - (p & 7u))) & 1u;
     }
 
     int decode_huff(const HuffTrie& t) {
@@ -96,7 +96,7 @@ public:
                 return -1;
             }
             const std::size_t p = pos++;
-            const int b = static_cast<int>((data[p >> 3u] >> (7u - (p & 7u))) & 1u);
+            const int b = static_cast<int>((static_cast<uint32_t>(data[p >> 3u]) >> (7u - (p & 7u))) & 1u);
             cur = t.nodes[static_cast<std::size_t>(cur)].child[b];
             if (cur < 0) {
                 error = true;
@@ -133,7 +133,7 @@ public:
     void write_slice(const BitReader& src, std::size_t start_bit, std::size_t num_bits) {
         for (std::size_t i = 0; i < num_bits; ++i) {
             const std::size_t p = start_bit + i;
-            const uint32_t b = static_cast<uint32_t>((src.data[p >> 3u] >> (7u - (p & 7u))) & 1u);
+            const uint32_t b = (static_cast<uint32_t>(src.data[p >> 3u]) >> (7u - (p & 7u))) & 1u;
             write1(b);
         }
     }
@@ -144,7 +144,7 @@ public:
 };
 
 inline uint16_t read_be16(const uint8_t* p) {
-    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8u) | static_cast<uint16_t>(p[1]));
+    return static_cast<uint16_t>((static_cast<uint32_t>(p[0]) << 8u) | static_cast<uint32_t>(p[1]));
 }
 
 inline uint32_t read_be32(const uint8_t* p) {

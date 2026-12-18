@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -154,16 +155,32 @@ int run_cli(const std::vector<std::filesystem::path>& args) {
 
 #ifdef _WIN32
 int wmain(int argc, wchar_t** argv) {
-    std::vector<std::filesystem::path> args;
-    args.reserve(argc > 1 ? static_cast<std::size_t>(argc - 1) : 0u);
-    for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
-    return run_cli(args);
+    try {
+        std::vector<std::filesystem::path> args;
+        args.reserve(argc > 1 ? static_cast<std::size_t>(argc - 1) : 0u);
+        for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
+        return run_cli(args);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "Error: %s\n", e.what());
+        return EXIT_FAILURE;
+    } catch (...) {
+        std::fprintf(stderr, "Error: unknown exception\n");
+        return EXIT_FAILURE;
+    }
 }
 #else
 int main(int argc, char** argv) {
-    std::vector<std::filesystem::path> args;
-    args.reserve(argc > 1 ? static_cast<std::size_t>(argc - 1) : 0u);
-    for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
-    return run_cli(args);
+    try {
+        std::vector<std::filesystem::path> args;
+        args.reserve(argc > 1 ? static_cast<std::size_t>(argc - 1) : 0u);
+        for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
+        return run_cli(args);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "Error: %s\n", e.what());
+        return EXIT_FAILURE;
+    } catch (...) {
+        std::fprintf(stderr, "Error: unknown exception\n");
+        return EXIT_FAILURE;
+    }
 }
 #endif

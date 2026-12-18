@@ -3,9 +3,11 @@
 #include "tables.hpp"
 
 #include <algorithm>
-#include <array>
+#include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 namespace aacpacker {
@@ -15,7 +17,7 @@ namespace {
 using namespace detail;
 using namespace tables;
 
-constexpr int kInf = 1 << 28;
+constexpr int kInf = static_cast<int>(1u << 28u);
 constexpr std::size_t kMaxElementsPerFrame = 64;
 
 struct BitSlice {
@@ -56,7 +58,7 @@ struct IcsInfo {
     int num_swb = 0;
     const uint16_t* swb_offset = nullptr;
 
-    bool equal_for_common(const IcsInfo& o) const {
+    [[nodiscard]] bool equal_for_common(const IcsInfo& o) const {
         return reserved_bit == o.reserved_bit &&
                window_sequence == o.window_sequence &&
                window_shape == o.window_shape &&
@@ -93,7 +95,7 @@ struct Ics {
 };
 
 struct Element {
-    enum Kind { SCE, CPE, LFE, DSE, FIL } kind = SCE;
+    enum Kind : uint8_t { SCE, CPE, LFE, DSE, FIL } kind = SCE;
     uint8_t tag = 0;
 
     bool common_window = false;
@@ -111,9 +113,10 @@ struct Element {
 };
 
 int ilog2_positive(int v) {
+    unsigned u = static_cast<unsigned>(v);
     int b = 0;
-    while (v > 1) {
-        v >>= 1;
+    while (u > 1u) {
+        u >>= 1u;
         ++b;
     }
     return b;
@@ -174,7 +177,7 @@ int read_escape(BitReader& br) {
         ++n;
         if (n > 13 || br.error) return -1;
     }
-    const int val = (1 << n) + static_cast<int>(br.read(n));
+    const int val = static_cast<int>(1u << static_cast<unsigned>(n)) + static_cast<int>(br.read(n));
     if (br.error || val > 8191) return -1;
     return val;
 }
@@ -183,7 +186,7 @@ void write_escape(BitWriter& bw, int abs_v) {
     const int n = ilog2_positive(abs_v);
     for (int i = 0; i < n - 4; ++i) bw.write1(1);
     bw.write1(0);
-    bw.write(static_cast<uint32_t>(abs_v - (1 << n)), n);
+    bw.write(static_cast<uint32_t>(abs_v) - (1u << static_cast<unsigned>(n)), n);
 }
 
 int band_spectral_bits(const int16_t* coeffs, int width, uint8_t cb) {
@@ -295,7 +298,7 @@ bool parse_ics(BitReader& br, Ics& ics, bool common_window, int sf_idx) {
 
     const auto& info = ics.info;
     const int sect_bits = (info.window_sequence == 2) ? 3 : 5;
-    const int sect_esc = (1 << sect_bits) - 1;
+    const int sect_esc = static_cast<int>((1u << static_cast<unsigned>(sect_bits)) - 1u);
 
     // 1. section_data
     for (int g = 0; g < info.num_window_groups; ++g) {
@@ -427,7 +430,8 @@ bool parse_ics(BitReader& br, Ics& ics, bool common_window, int sf_idx) {
             const int off = static_cast<int>(info.swb_offset[sfb]);
             const int width = static_cast<int>(info.swb_offset[sfb + 1]) - off;
             if (off < 0 || width <= 0 || off + width > win_limit) return false;
-            if ((cb <= 4 && (width & 3) != 0) || (cb >= 5 && (width & 1) != 0)) return false;
+            if ((cb <= 4 && (static_cast<unsigned>(width) & 3u) != 0u) ||
+                (cb >= 5 && (static_cast<unsigned>(width) & 1u) != 0u)) return false;
 
             const auto& trie = t.spec_trie[cb];
             for (int w = 0; w < glen; ++w) {
@@ -508,15 +512,15 @@ struct AdtsCrc16 {
     uint16_t crc = 0xFFFFu;
 
     void feed_bit(uint32_t bit) {
-        const uint16_t top = static_cast<uint16_t>((crc >> 15u) & 1u);
-        crc = static_cast<uint16_t>(crc << 1u);
+        const uint16_t top = static_cast<uint16_t>((static_cast<unsigned>(crc) >> 15u) & 1u);
+        crc = static_cast<uint16_t>(static_cast<unsigned>(crc) << 1u);
         if ((top ^ static_cast<uint16_t>(bit & 1u)) != 0u) crc ^= 0x8005u;
     }
 
     void feed_bytes(const uint8_t* data, std::size_t n) {
         for (std::size_t i = 0; i < n; ++i) {
-            const uint8_t b = data[i];
-            for (int k = 7; k >= 0; --k) feed_bit(static_cast<uint32_t>(b >> static_cast<unsigned>(k)));
+            const uint32_t b = data[i];
+            for (int k = 7; k >= 0; --k) feed_bit(b >> static_cast<unsigned>(k));
         }
     }
 
@@ -525,7 +529,7 @@ struct AdtsCrc16 {
         const std::size_t take = (max_bits == 0u) ? len : std::min(len, max_bits);
         for (std::size_t i = 0; i < take; ++i) {
             const std::size_t p = start_bit + i;
-            feed_bit(static_cast<uint32_t>((data[p >> 3u] >> (7u - (p & 7u))) & 1u));
+            feed_bit((static_cast<uint32_t>(data[p >> 3u]) >> (7u - (p & 7u))) & 1u);
         }
         if (max_bits > 0u && take < max_bits) {
             for (std::size_t i = take; i < max_bits; ++i) feed_bit(0u);
@@ -621,7 +625,7 @@ bool parse_raw_data_block(BitReader& br, std::vector<Element>& elems, int sf_idx
             if (cnt == 0) {
                 el.fil_is_pure_padding = true;
             } else {
-                const uint8_t ext_type = static_cast<uint8_t>((el.fil_bytes[0] >> 4u) & 0xFu);
+                const uint8_t ext_type = static_cast<uint8_t>((static_cast<unsigned>(el.fil_bytes[0]) >> 4u) & 0xFu);
                 el.fil_is_pure_padding = (ext_type == 0x0u || ext_type == 0x1u);
             }
             elems.push_back(std::move(el));
@@ -682,7 +686,7 @@ int measure_ics_bits(const Ics& ics, bool common_window) {
     if (!common_window) bits += (info.window_sequence == 2) ? 15 : 11;
 
     const int sect_bits = (info.window_sequence == 2) ? 3 : 5;
-    const int sect_esc = (1 << sect_bits) - 1;
+    const int sect_esc = static_cast<int>((1u << static_cast<unsigned>(sect_bits)) - 1u);
     for (int g = 0; g < info.num_window_groups; ++g) {
         for (const auto& sec : ics.sections[g]) {
             bits += 4 + sect_bits * (1 + static_cast<int>(sec.len) / sect_esc);
@@ -746,7 +750,7 @@ void write_ics(BitWriter& bw, const BitReader& orig_br, const Ics& ics, bool com
     if (!common_window) write_ics_info(bw, info);
 
     const int sect_bits = (info.window_sequence == 2) ? 3 : 5;
-    const int sect_esc = (1 << sect_bits) - 1;
+    const int sect_esc = static_cast<int>((1u << static_cast<unsigned>(sect_bits)) - 1u);
     for (int g = 0; g < info.num_window_groups; ++g) {
         for (const auto& sec : ics.sections[g]) {
             bw.write(sec.cb, 4);
@@ -900,7 +904,7 @@ void optimize_ics_dp(Ics& ics, bool common_window, uint64_t& dp_saved_bits,
 
     static constexpr int kLav[12] = {0, 1, 1, 2, 2, 4, 4, 7, 7, 12, 12, 8191};
     const int sect_bits = (info.window_sequence == 2) ? 3 : 5;
-    const int sect_esc = (1 << sect_bits) - 1;
+    const int sect_esc = static_cast<int>((1u << static_cast<unsigned>(sect_bits)) - 1u);
     const int G = info.num_window_groups;
     const int S = info.max_sfb;
 
