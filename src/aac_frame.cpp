@@ -1088,6 +1088,16 @@ void optimize_global_gain(Ics& ics, bool common_window, uint64_t& gg_saved_bits)
     }
 }
 
+bool band_hit_by_pulse(const Ics& ics, int sfb) {
+    if (!ics.pulse_present) return false;
+    const int lo = static_cast<int>(ics.info.swb_offset[sfb]);
+    const int hi = static_cast<int>(ics.info.swb_offset[sfb + 1]);
+    for (int i = 0; i < ics.num_pulse; ++i) {
+        if (ics.pulse_pos[i] >= lo && ics.pulse_pos[i] < hi) return true;
+    }
+    return false;
+}
+
 bool bin_guaranteed_zero_before_tns(const Element& el, int ch_idx, int w, int sfb) {
     const Ics& ics = el.ch[ch_idx];
     if (sfb >= ics.info.max_sfb) return true;
@@ -1100,6 +1110,7 @@ bool bin_guaranteed_zero_before_tns(const Element& el, int ch_idx, int w, int sf
 
     auto single_ch_zero = [&](const Ics& c) {
         const uint8_t cb = c.band_type[g][sfb];
+        if (band_hit_by_pulse(c, sfb)) return false;
         if (cb == 0) return true;
         if (cb >= 13) return false;
         const int off = static_cast<int>(c.info.swb_offset[sfb]);
@@ -1496,14 +1507,18 @@ void optimize_element_pre_dp(Element& el, int sf_idx, const Config& cfg, FrameRe
 void optimize_element_post_dp(Element& el, FrameResult& res) {
     if (el.kind != Element::CPE) return;
     if (el.common_window && el.ms_mask_present == 1u) {
-        bool all0 = true, all1 = true;
+        bool all0 = true, all1 = true, has_is = false;
         for (int g = 0; g < el.ch[0].info.num_window_groups; ++g) {
             for (int sfb = 0; sfb < el.ch[0].info.max_sfb; ++sfb) {
-                if (el.ch[0].band_type[g][sfb] == 0 && el.ch[1].band_type[g][sfb] == 0) continue;
+                const uint8_t b1 = el.ch[1].band_type[g][sfb];
+                if (b1 == 14u || b1 == 15u) has_is = true;
+                if (el.ch[0].band_type[g][sfb] == 0 && b1 == 0) continue;
                 if (el.ms_mask[g][sfb] != 0) all0 = false;
                 else all1 = false;
             }
         }
+        // decoders disagree on whether ms_mask_present == 2 flips intensity stereo sign
+        if (has_is) all1 = false;
         if (all0 || all1) {
             const int before = total_element_bits(el);
             Element cand = el;
@@ -1650,11 +1665,15 @@ CanonicalChannel build_canonical_channel(const Element& el, int ch_idx, int sf_i
                         if (cb0 == 13) {
                             ch0_nz = true;
                         } else if (cb0 >= 1 && cb0 <= 11) {
-                            const int off = static_cast<int>(ics.info.swb_offset[sfb]);
-                            const int width = static_cast<int>(ics.info.swb_offset[sfb + 1]) - off;
-                            const int16_t* p0 = el.ch[0].coeffs + w * 128 + off;
-                            for (int i = 0; i < width; ++i) {
-                                if (p0[i] != 0) { ch0_nz = true; break; }
+                            if (band_hit_by_pulse(el.ch[0], sfb)) {
+                                ch0_nz = true;
+                            } else {
+                                const int off = static_cast<int>(ics.info.swb_offset[sfb]);
+                                const int width = static_cast<int>(ics.info.swb_offset[sfb + 1]) - off;
+                                const int16_t* p0 = el.ch[0].coeffs + w * 128 + off;
+                                for (int i = 0; i < width; ++i) {
+                                    if (p0[i] != 0) { ch0_nz = true; break; }
+                                }
                             }
                         }
                     } else {
@@ -1663,17 +1682,24 @@ CanonicalChannel build_canonical_channel(const Element& el, int ch_idx, int sf_i
                     if (ch0_nz) {
                         b.mode = 2;
                         b.sf = ics.is_abs[g][sfb];
-                        int sgn = (cb == 15) ? 1 : -1;
-                        if (is_cpe_cw && el.ms_mask_present != 0 && ms) sgn = -sgn;
-                        b.sign_or_ms = sgn;
+                        if (is_cpe_cw && el.ms_mask_present == 2u) {
+                            // keep mode 2 distinct from modes 0/1 on intensity bands
+                            b.sign_or_ms = (cb == 15) ? 2 : -2;
+                        } else {
+                            int sgn = (cb == 15) ? 1 : -1;
+                            if (is_cpe_cw && el.ms_mask_present == 1u && el.ms_mask[g][sfb] != 0) {
+                                sgn = -sgn;
+                            }
+                            b.sign_or_ms = sgn;
+                        }
                     }
                 } else {
                     const int off = static_cast<int>(ics.info.swb_offset[sfb]);
                     const int width = static_cast<int>(ics.info.swb_offset[sfb + 1]) - off;
                     const int16_t* p = ics.coeffs + w * 128 + off;
-                    bool nz = false;
-                    for (int i = 0; i < width; ++i) {
-                        if (p[i] != 0) { nz = true; break; }
+                    bool nz = band_hit_by_pulse(ics, sfb);
+                    for (int i = 0; !nz && i < width; ++i) {
+                        if (p[i] != 0) nz = true;
                     }
                     if (nz) {
                         b.mode = 1;
@@ -1834,11 +1860,13 @@ FrameResult pack_frame(const uint8_t* raw_data_block, std::size_t size,
             continue;
         }
         if (el.kind == Element::SCE || el.kind == Element::LFE) {
+            if (el.ch[0].pulse_present) continue;
             optimize_element_pre_dp(el, sf_idx, cfg, res);
             if (cfg.optimize_sections) optimize_ics_dp(el.ch[0], false, res.dp_saved_bits);
             if (cfg.optimize_global_gain) optimize_global_gain(el.ch[0], false, res.gg_saved_bits);
             if (cfg.merge_short_groups) optimize_short_group_merging(el, cfg, res);
         } else if (el.kind == Element::CPE) {
+            if (el.ch[0].pulse_present || el.ch[1].pulse_present) continue;
             optimize_element_pre_dp(el, sf_idx, cfg, res);
             if (cfg.optimize_sections) {
                 optimize_ics_dp(el.ch[0], el.common_window, res.dp_saved_bits);
