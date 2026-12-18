@@ -63,8 +63,8 @@ check_audio_file() {
     if [ "$HAS_AFCONVERT" = "1" ] && [ "$ext" != "mp4" ]; then
         local r_ca="$WORKDIR/ref_ca.wav" g_ca="$WORKDIR/got_ca.wav"
         rm -f "$r_ca" "$g_ca"
-        if afconvert -f WAVE -d LEI32 "$src" "$r_ca" 2>/dev/null; then
-            if ! afconvert -f WAVE -d LEI32 "$t1" "$g_ca" 2>/dev/null; then
+        if afconvert -f WAVE -d LEI32 "$src" "$r_ca" 2>/dev/null && [ -s "$r_ca" ]; then
+            if ! afconvert -f WAVE -d LEI32 "$t1" "$g_ca" 2>/dev/null || [ ! -s "$g_ca" ]; then
                 fail "$label: CoreAudio decode out failed"
             else
                 python3 -c '
@@ -86,8 +86,9 @@ assert pcm(sys.argv[1]) == pcm(sys.argv[2])
     if [ "$HAS_FAAD" = "1" ] && [ "$ext" != "mp4" ]; then
         local r_fd="$WORKDIR/ref_fd.wav" g_fd="$WORKDIR/got_fd.wav"
         rm -f "$r_fd" "$g_fd"
-        if faad -q -o "$r_fd" "$src" 2>/dev/null; then
-            if ! faad -q -o "$g_fd" "$t1" 2>/dev/null; then
+        # faad2 <= 2.11 exits 0 even when decodeMP4file fails without writing output
+        if faad -q -o "$r_fd" "$src" 2>/dev/null && [ -s "$r_fd" ]; then
+            if ! faad -q -o "$g_fd" "$t1" 2>/dev/null || [ ! -s "$g_fd" ]; then
                 fail "$label: faad2 decode out failed"
             else
                 cmp -s "$r_fd" "$g_fd" || fail "$label: faad2 PCM mismatch"
