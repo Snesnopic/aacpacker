@@ -277,16 +277,26 @@ struct ChunkRef {
 
 struct MoovStripPlan {
     std::vector<std::pair<uint64_t, uint64_t>> removed; // (rel_start, len) inside moov
+    std::vector<uint64_t> prefix_len;
     std::map<uint64_t, uint64_t> dec_by_rel;
     std::map<uint64_t, Box> box_by_rel;
 
-    uint64_t shift(uint64_t rel_pos) const {
-        uint64_t removed_before = 0;
-        for (const auto& [s, len] : removed) {
-            if (s < rel_pos) removed_before += len;
-            else break;
+    void finalize() {
+        std::sort(removed.begin(), removed.end());
+        prefix_len.resize(removed.size() + 1u);
+        prefix_len[0] = 0;
+        for (std::size_t i = 0; i < removed.size(); ++i) {
+            prefix_len[i + 1u] = prefix_len[i] + removed[i].second;
         }
-        return rel_pos - removed_before;
+    }
+
+    [[nodiscard]] uint64_t shift(uint64_t rel_pos) const {
+        if (removed.empty()) return rel_pos;
+        const auto it = std::lower_bound(
+            removed.begin(), removed.end(), rel_pos,
+            [](const std::pair<uint64_t, uint64_t>& entry, uint64_t pos) { return entry.first < pos; });
+        const std::size_t idx = static_cast<std::size_t>(it - removed.begin());
+        return rel_pos - prefix_len[idx];
     }
 };
 
@@ -329,17 +339,16 @@ void collect_moov_padding(const uint8_t* moov_data, uint64_t moov_start,
 
 bool meta_has_iloc_mem(const uint8_t* base, uint64_t base_off, const Box& meta) {
     std::vector<Box> ch;
-    if (meta.payload_size() >= 12u &&
-        parse_boxes_mem(base, base_off, meta.payload_start() + 4u, meta.end(), ch)) {
+    if (meta.payload_size() >= 12u) {
+        const bool ok4 = parse_boxes_mem(base, base_off, meta.payload_start() + 4u, meta.end(), ch);
         for (const auto& c : ch) {
             if (c.is("iloc")) return true;
         }
-        return false;
+        if (ok4) return false;
     }
-    if (parse_boxes_mem(base, base_off, meta.payload_start(), meta.end(), ch)) {
-        for (const auto& c : ch) {
-            if (c.is("iloc")) return true;
-        }
+    (void)parse_boxes_mem(base, base_off, meta.payload_start(), meta.end(), ch);
+    for (const auto& c : ch) {
+        if (c.is("iloc")) return true;
     }
     return false;
 }
@@ -347,7 +356,8 @@ bool meta_has_iloc_mem(const uint8_t* base, uint64_t base_off, const Box& meta) 
 bool container_has_iloc_mem(const uint8_t* base, uint64_t base_off, const Box& parent, int depth) {
     if (depth > kMaxBoxDepth) return false;
     std::vector<Box> children;
-    if (!parse_boxes_mem(base, base_off, parent.payload_start(), parent.end(), children)) return false;
+    // inspect all parsed boxes even if a trailing quicktime zero terminator stops parse_boxes_mem
+    (void)parse_boxes_mem(base, base_off, parent.payload_start(), parent.end(), children);
     for (const auto& c : children) {
         if (c.is("iloc")) return true;
         if (c.is("meta")) {
@@ -365,25 +375,23 @@ bool top_box_has_iloc_stream(std::ifstream& in, const Box& b, int depth) {
     std::vector<Box> ch;
     std::string err;
     if (b.is("meta")) {
-        if (b.payload_size() >= 12u &&
-            parse_boxes_stream(in, b.payload_start() + 4u, b.end(), ch, err)) {
+        if (b.payload_size() >= 12u) {
+            const bool ok4 = parse_boxes_stream(in, b.payload_start() + 4u, b.end(), ch, err);
             for (const auto& c : ch) {
                 if (c.is("iloc")) return true;
             }
-            return false;
+            if (ok4) return false;
         }
-        if (parse_boxes_stream(in, b.payload_start(), b.end(), ch, err)) {
-            for (const auto& c : ch) {
-                if (c.is("iloc")) return true;
-            }
+        (void)parse_boxes_stream(in, b.payload_start(), b.end(), ch, err);
+        for (const auto& c : ch) {
+            if (c.is("iloc")) return true;
         }
         return false;
     }
     if (b.is("udta")) {
-        if (parse_boxes_stream(in, b.payload_start(), b.end(), ch, err)) {
-            for (const auto& c : ch) {
-                if (top_box_has_iloc_stream(in, c, depth + 1)) return true;
-            }
+        (void)parse_boxes_stream(in, b.payload_start(), b.end(), ch, err);
+        for (const auto& c : ch) {
+            if (top_box_has_iloc_stream(in, c, depth + 1)) return true;
         }
     }
     return false;
@@ -554,11 +562,17 @@ bool build_track_chunks(const std::vector<TrackInfo>& tracks,
                 return false;
             }
 
+            // mdats are sorted by ascending file offset
             std::size_t mdat_idx = mdats.size();
-            for (std::size_t mi = 0; mi < mdats.size(); ++mi) {
-                if (off >= mdats[mi].payload_start() && off + bytes <= mdats[mi].end()) {
-                    mdat_idx = mi;
-                    break;
+            if (!mdats.empty()) {
+                const auto it = std::upper_bound(
+                    mdats.begin(), mdats.end(), off,
+                    [](uint64_t pos, const Box& b) { return pos < b.start; });
+                if (it != mdats.begin()) {
+                    const std::size_t mi = static_cast<std::size_t>((it - mdats.begin()) - 1);
+                    if (off >= mdats[mi].payload_start() && off + bytes <= mdats[mi].end()) {
+                        mdat_idx = mi;
+                    }
                 }
             }
             if (mdat_idx == mdats.size()) {
@@ -759,7 +773,7 @@ bool pack_isobmff_file(const std::filesystem::path& input,
         std::vector<Box> ancestors = {moov_box};
         collect_moov_padding(moov_orig.data(), moov_box.start, moov_box, moov_box.payload_start(),
                              ancestors, moov_plan, 0);
-        std::sort(moov_plan.removed.begin(), moov_plan.removed.end());
+        moov_plan.finalize();
         for (const auto& [_, len] : moov_plan.removed) mp4_pad_bytes += len;
         for (std::size_t i = 0; i < top.size(); ++i) {
             if (is_padding_box(top[i])) strip_top[i] = 1;
@@ -977,8 +991,12 @@ bool pack_isobmff_file(const std::filesystem::path& input,
     }
 
     // patch stsz and stco/co64 inside moov_new
+    std::vector<uint64_t> stco_off_by_track(tracks.size(), 0);
     for (std::size_t ti = 0; ti < tracks.size(); ++ti) {
         const auto& tr = tracks[ti];
+        if (!tr.chunk_offsets.empty()) {
+            stco_off_by_track[ti] = moov_plan.shift(tr.stco_entries_rel);
+        }
         if (tr.is_aac && packed_tracks[ti].shrunk_any) {
             const uint64_t stsz_off = moov_plan.shift(tr.stsz_entries_rel);
             for (uint32_t s = 0; s < tr.sample_count; ++s) {
@@ -989,7 +1007,7 @@ bool pack_isobmff_file(const std::filesystem::path& input,
     }
     for (const auto& cr : chunks) {
         const auto& tr = tracks[cr.track_idx];
-        const uint64_t stco_off = moov_plan.shift(tr.stco_entries_rel);
+        const uint64_t stco_off = stco_off_by_track[cr.track_idx];
         if (tr.co64) {
             write_be64(moov_new.data() + stco_off + cr.chunk_idx * 8u, cr.new_offset);
         } else {
@@ -1166,7 +1184,7 @@ bool verify_isobmff_equal(const std::filesystem::path& a,
         std::vector<Box> ancestors = {pi.moov_box};
         collect_moov_padding(pi.moov_buf.data(), pi.moov_box.start, pi.moov_box,
                              pi.moov_box.payload_start(), ancestors, plan, 0);
-        std::sort(plan.removed.begin(), plan.removed.end());
+        plan.finalize();
         norm.clear();
         norm.reserve(pi.moov_buf.size());
         uint64_t cur = 0;
