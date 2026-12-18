@@ -29,8 +29,11 @@ void expect(bool cond, const char* expr, int line) {
 
 #define EXPECT(x) expect((x), #x, __LINE__)
 
-// builds a valid minimal silent aac-lc raw_data_block (1 sce, max_sfb=0) plus optional id_fil padding
-std::vector<uint8_t> make_silent_sce_rdb(std::size_t fil_pad_bytes, bool include_sbr_fil = false) {
+// builds a valid minimal silent aac-lc raw_data_block (1 sce, max_sfb=0) plus optional id_fil/dse
+std::vector<uint8_t> make_silent_sce_rdb(std::size_t fil_pad_bytes,
+                                         bool include_sbr_fil = false,
+                                         const std::vector<uint8_t>* dse_payload = nullptr,
+                                         bool dse_align = false) {
     BitWriter bw;
     bw.write(0, 3);    // id_sce
     bw.write(0, 4);    // tag
@@ -43,6 +46,20 @@ std::vector<uint8_t> make_silent_sce_rdb(std::size_t fil_pad_bytes, bool include
     bw.write1(0);      // pulse_present
     bw.write1(0);      // tns_present
     bw.write1(0);      // gain_control_present
+    if (dse_payload) {
+        bw.write(4, 3); // id_dse
+        bw.write(0, 4); // tag
+        bw.write1(dse_align ? 1u : 0u);
+        const std::size_t n = dse_payload->size();
+        if (n >= 255u) {
+            bw.write(255, 8);
+            bw.write(static_cast<uint32_t>(n - 255u), 8);
+        } else {
+            bw.write(static_cast<uint32_t>(n), 8);
+        }
+        if (dse_align) bw.align_byte();
+        for (uint8_t b : *dse_payload) bw.write(b, 8);
+    }
     if (include_sbr_fil) {
         bw.write(6, 3);    // id_fil
         bw.write(3, 4);    // 3 bytes
@@ -66,18 +83,126 @@ std::vector<uint8_t> make_silent_sce_rdb(std::size_t fil_pad_bytes, bool include
     return bw.buf;
 }
 
-std::vector<uint8_t> wrap_adts_frame(const std::vector<uint8_t>& rdb, int sf_idx, int chan_cfg) {
-    const std::size_t len = 7u + rdb.size();
+// builds a valid sce with 1 spectral band (cb=1, nonzero coeff, sf != global_gain) + 1 pns band (cb=13)
+std::vector<uint8_t> make_pns_sce_rdb(uint8_t global_gain, int sf_band0, int noise_9bit) {
+    BitWriter bw;
+    bw.write(0, 3);             // id_sce
+    bw.write(0, 4);             // tag
+    bw.write(global_gain, 8);   // global_gain
+    bw.write1(0);               // reserved
+    bw.write(0, 2);             // only_long
+    bw.write1(0);               // window_shape
+    bw.write(2, 6);             // max_sfb = 2 (band 0: cb=1, band 1: cb=13 pns)
+    bw.write1(0);               // predictor_present
+    // section_data: cb=1 len=1, cb=13 len=1
+    bw.write(1, 4); bw.write(1, 5);
+    bw.write(13, 4); bw.write(1, 5);
+    // scale_factor_data: band 0 delta = sf_band0 - global_gain, band 1 noise 9-bit
+    const int sym = (sf_band0 - static_cast<int>(global_gain)) + 60;
+    bw.write(tables::ff_aac_scalefactor_code[sym], static_cast<int>(tables::ff_aac_scalefactor_bits[sym]));
+    bw.write(static_cast<uint32_t>(noise_9bit), 9);
+    bw.write1(0); // pulse
+    bw.write1(0); // tns
+    bw.write1(0); // gain_control
+    // spectral_data for band 0 at sf_idx=3 (48kHz, width=4): 1 quad (1, 0, 0, 0) in cb=1
+    const int qidx = (1 + 1) * 27 + (0 + 1) * 9 + (0 + 1) * 3 + (0 + 1);
+    bw.write(tables::ff_aac_spectral_codes[0][qidx], static_cast<int>(tables::ff_aac_spectral_bits[0][qidx]));
+    bw.write(7, 3); // id_end
+    bw.align_byte();
+    return bw.buf;
+}
+
+// builds a stereo cpe with common_window=1 and optional id_fil padding (tests both reg1=192 and reg2=128)
+std::vector<uint8_t> make_stereo_cpe_rdb(std::size_t fil_pad_bytes, bool long_payload) {
+    BitWriter bw;
+    bw.write(1, 3);   // id_cpe
+    bw.write(0, 4);   // tag
+    bw.write1(1);     // common_window = 1
+    bw.write1(0);     // reserved
+    bw.write(0, 2);   // only_long
+    bw.write1(0);     // window_shape
+    const int msfb = long_payload ? 20 : 0;
+    bw.write(static_cast<uint32_t>(msfb), 6); // max_sfb
+    bw.write1(0);     // predictor_present
+    bw.write(0, 2);   // ms_mask_present = 0
+    for (int ch = 0; ch < 2; ++ch) {
+        bw.write(140, 8); // global_gain
+        if (msfb > 0) {
+            bw.write(1, 4);
+            bw.write(static_cast<uint32_t>(msfb), 5);
+            for (int s = 0; s < msfb; ++s) {
+                bw.write(tables::ff_aac_scalefactor_code[60], static_cast<int>(tables::ff_aac_scalefactor_bits[60]));
+            }
+        }
+        bw.write1(0); // pulse
+        bw.write1(0); // tns
+        bw.write1(0); // gain_control
+        if (msfb > 0) {
+            const int total_bins = static_cast<int>(tables::ff_swb_offset_1024[3][msfb]);
+            const int qidx = (1 + 1) * 27 + (0 + 1) * 9 + (0 + 1) * 3 + (0 + 1);
+            for (int i = 0; i < total_bins; i += 4) {
+                bw.write(tables::ff_aac_spectral_codes[0][qidx], static_cast<int>(tables::ff_aac_spectral_bits[0][qidx]));
+            }
+        }
+    }
+    if (fil_pad_bytes > 0) {
+        bw.write(6, 3);
+        if (fil_pad_bytes >= 15) {
+            bw.write(15, 4);
+            bw.write(static_cast<uint32_t>(fil_pad_bytes - 14), 8);
+        } else {
+            bw.write(static_cast<uint32_t>(fil_pad_bytes), 4);
+        }
+        bw.write(0x10, 8);
+        for (std::size_t i = 1; i < fil_pad_bytes; ++i) bw.write(0xA5, 8);
+    }
+    bw.write(7, 3);
+    bw.align_byte();
+    return bw.buf;
+}
+
+std::vector<uint8_t> wrap_adts_frame(const std::vector<uint8_t>& rdb, int sf_idx, int chan_cfg,
+                                     bool with_crc = false, uint16_t crc_xor = 0) {
+    const std::size_t hdr_len = with_crc ? 9u : 7u;
+    const std::size_t len = hdr_len + rdb.size();
     std::vector<uint8_t> f(len, 0);
     f[0] = 0xFF;
-    f[1] = 0xF1; // mpeg4, protection_absent=1
+    f[1] = with_crc ? 0xF0u : 0xF1u;
     f[2] = static_cast<uint8_t>((1u << 6u) | (static_cast<unsigned>(sf_idx) << 2u) | ((static_cast<unsigned>(chan_cfg) >> 2u) & 1u));
     f[3] = static_cast<uint8_t>(((static_cast<unsigned>(chan_cfg) & 3u) << 6u) | ((len >> 11u) & 3u));
     f[4] = static_cast<uint8_t>((len >> 3u) & 0xFFu);
     f[5] = static_cast<uint8_t>(((len & 7u) << 5u) | 0x1Fu);
     f[6] = 0xFC;
-    std::memcpy(f.data() + 7, rdb.data(), rdb.size());
+    if (with_crc) {
+        uint16_t crc = 0;
+        const bool ok = compute_adts_crc16(f.data(), rdb.data(), rdb.size(), sf_idx, crc);
+        EXPECT(ok);
+        crc ^= crc_xor;
+        f[7] = static_cast<uint8_t>((crc >> 8u) & 0xFFu);
+        f[8] = static_cast<uint8_t>(crc & 0xFFu);
+    }
+    std::memcpy(f.data() + hdr_len, rdb.data(), rdb.size());
     return f;
+}
+
+std::vector<uint8_t> make_box(const char (&tag)[5], const std::vector<uint8_t>& payload, bool largesize = false) {
+    const std::size_t hsz = largesize ? 16u : 8u;
+    const uint64_t total = hsz + payload.size();
+    std::vector<uint8_t> b(static_cast<std::size_t>(total), 0);
+    if (largesize) {
+        write_be32(b.data(), 1u);
+        std::memcpy(b.data() + 4, tag, 4);
+        write_be64(b.data() + 8, total);
+    } else {
+        write_be32(b.data(), static_cast<uint32_t>(total));
+        std::memcpy(b.data() + 4, tag, 4);
+    }
+    if (!payload.empty()) std::memcpy(b.data() + hsz, payload.data(), payload.size());
+    return b;
+}
+
+void append_vec(std::vector<uint8_t>& dst, const std::vector<uint8_t>& src) {
+    dst.insert(dst.end(), src.begin(), src.end());
 }
 
 void test_bitstream_and_tables() {
@@ -95,7 +220,6 @@ void test_bitstream_and_tables() {
     EXPECT(br.read1() == 1u);
     EXPECT(!br.error);
 
-    // verify every scalefactor symbol round-trips through sf_trie
     const auto& ht = huff_tables();
     for (int sym = 0; sym < 121; ++sym) {
         BitWriter sw;
@@ -121,21 +245,298 @@ void test_frame_pack_and_sbr_preservation() {
     EXPECT(fr.data.size() < rdb.size());
     EXPECT(verify_frame_equal(rdb.data(), rdb.size(), fr.data.data(), fr.data.size(), 3));
 
-    // idempotence: packing again must not shrink further
     const FrameResult fr2 = pack_frame(fr.data.data(), fr.data.size(), 3, cfg);
     EXPECT(fr2.parsed);
     EXPECT(!fr2.shrunk);
     EXPECT(fr2.data == fr.data);
 }
 
+void test_dse_and_pns_global_gain() {
+    // pns + global_gain alignment: sf_band0=135 != global_gain=120 -> delta=+15 shrinks to delta=0
+    const auto pns_rdb = make_pns_sce_rdb(120, 135, 256);
+    std::vector<uint8_t> rt;
+    EXPECT(roundtrip_raw_data_block(pns_rdb.data(), pns_rdb.size(), 3, rt));
+    EXPECT(rt == pns_rdb);
+
+    Config cfg;
+    const FrameResult fr = pack_frame(pns_rdb.data(), pns_rdb.size(), 3, cfg);
+    EXPECT(fr.parsed);
+    EXPECT(fr.gg_saved_bits > 0u);
+    EXPECT(fr.verified);
+    EXPECT(verify_frame_equal(pns_rdb.data(), pns_rdb.size(), fr.data.data(), fr.data.size(), 3));
+
+    // dse preservation (both aligned and unaligned, including escape length >= 255)
+    std::vector<uint8_t> dse_big(260);
+    for (std::size_t i = 0; i < dse_big.size(); ++i) dse_big[i] = static_cast<uint8_t>((i * 37u) & 0xFFu);
+    for (bool align : {false, true}) {
+        const auto dse_rdb = make_silent_sce_rdb(18, false, &dse_big, align);
+        EXPECT(roundtrip_raw_data_block(dse_rdb.data(), dse_rdb.size(), 3, rt));
+        EXPECT(rt == dse_rdb);
+        const FrameResult dfr = pack_frame(dse_rdb.data(), dse_rdb.size(), 3, cfg);
+        EXPECT(dfr.parsed);
+        EXPECT(dfr.shrunk);
+        EXPECT(dfr.verified);
+        EXPECT(verify_frame_equal(dse_rdb.data(), dse_rdb.size(), dfr.data.data(), dfr.data.size(), 3));
+    }
+}
+
+void test_adts_crc16_recompute_and_strip() {
+    const fs::path dir = fs::temp_directory_path() / "aacpacker_crc_test";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    const fs::path in_p = dir / "crc.aac";
+    const fs::path keep_p = dir / "crc_keep.aac";
+    const fs::path strip_p = dir / "crc_strip.aac";
+
+    std::vector<uint8_t> dse_data = {'A', 'A', 'C', 'P', 0x42, 0x99};
+    const auto f_sce = wrap_adts_frame(make_silent_sce_rdb(20, false, &dse_data, true), 3, 1, true, 0);
+    const auto f_cpe_short = wrap_adts_frame(make_stereo_cpe_rdb(20, false), 3, 2, true, 0);
+    const auto f_cpe_long = wrap_adts_frame(make_stereo_cpe_rdb(20, true), 3, 2, true, 0);
+    // intentionally corrupted crc frame: keep_crc must leave it untouched verbatim
+    const auto f_bad_crc = wrap_adts_frame(make_silent_sce_rdb(20), 3, 1, true, 0x0001u);
+
+    std::vector<uint8_t> all;
+    append_vec(all, f_sce);
+    append_vec(all, f_cpe_short);
+    append_vec(all, f_cpe_long);
+    append_vec(all, f_bad_crc);
+    {
+        std::ofstream o(in_p, std::ios::binary | std::ios::trunc);
+        o.write(reinterpret_cast<const char*>(all.data()), static_cast<std::streamsize>(all.size()));
+    }
+
+    // keep_crc = true: 3 valid frames shrink with recomputed valid crc, 1 bad-crc frame stays verbatim
+    Config cfg_keep;
+    cfg_keep.keep_crc = true;
+    Stats st_keep;
+    EXPECT(pack_file(in_p, keep_p, cfg_keep, &st_keep));
+    EXPECT(st_keep.frames_total == 4u);
+    EXPECT(st_keep.frames_shrunk == 3u);
+    EXPECT(st_keep.frames_skipped == 1u);
+    EXPECT(st_keep.output_bytes < st_keep.input_bytes);
+    EXPECT(verify_equal(in_p, keep_p));
+
+    // verify every rewritten frame kept protection_absent == 0 and carries a valid recomputed crc
+    std::ifstream ik(keep_p, std::ios::binary);
+    std::vector<uint8_t> kd((std::istreambuf_iterator<char>(ik)), std::istreambuf_iterator<char>());
+    std::size_t pos = 0;
+    int idx = 0;
+    while (pos < kd.size()) {
+        EXPECT((kd[pos + 1] & 1u) == 0u);
+        const std::size_t flen = (static_cast<std::size_t>(kd[pos + 3] & 3u) << 11u) |
+                                 (static_cast<std::size_t>(kd[pos + 4]) << 3u) |
+                                 static_cast<std::size_t>(kd[pos + 5] >> 5u);
+        if (idx < 3) {
+            uint16_t calc = 0;
+            EXPECT(compute_adts_crc16(kd.data() + pos, kd.data() + pos + 9, flen - 9, 3, calc));
+            EXPECT(calc == read_be16(kd.data() + pos + 7));
+        } else {
+            EXPECT(flen == f_bad_crc.size());
+            EXPECT(std::memcmp(kd.data() + pos, f_bad_crc.data(), flen) == 0);
+        }
+        pos += flen;
+        idx++;
+    }
+    EXPECT(idx == 4);
+
+    // keep_crc = false (--strip-crc): all 4 frames shrink and drop 2-byte crc
+    Config cfg_strip;
+    cfg_strip.keep_crc = false;
+    Stats st_strip;
+    EXPECT(pack_file(in_p, strip_p, cfg_strip, &st_strip));
+    EXPECT(st_strip.frames_shrunk == 4u);
+    EXPECT(st_strip.output_bytes < st_keep.output_bytes);
+    EXPECT(verify_equal(in_p, strip_p));
+
+    fs::remove_all(dir, ec);
+}
+
+void test_adts_multi_rdb_passthrough() {
+    const fs::path dir = fs::temp_directory_path() / "aacpacker_multirdb";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    const fs::path in_p = dir / "multi.aac";
+    const fs::path out_p = dir / "multi_out.aac";
+
+    const auto r1 = make_silent_sce_rdb(10);
+    const auto r2 = make_silent_sce_rdb(10);
+    std::vector<uint8_t> combined;
+    append_vec(combined, r1);
+    append_vec(combined, r2);
+    auto frame = wrap_adts_frame(combined, 3, 1, false);
+    frame[6] = static_cast<uint8_t>((frame[6] & 0xFCu) | 1u); // num_rdb = 1 (2 blocks)
+    {
+        std::ofstream o(in_p, std::ios::binary | std::ios::trunc);
+        o.write(reinterpret_cast<const char*>(frame.data()), static_cast<std::streamsize>(frame.size()));
+    }
+    Stats st;
+    EXPECT(pack_file(in_p, out_p, Config{}, &st));
+    EXPECT(st.frames_skipped == 1u);
+    EXPECT(st.output_bytes == st.input_bytes);
+    EXPECT(verify_equal(in_p, out_p));
+    fs::remove_all(dir, ec);
+}
+
+void test_isobmff_co64_largesize_and_inplace() {
+    const fs::path dir = fs::temp_directory_path() / "aacpacker_co64_test";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    const fs::path in_p = dir / "co64_test.m4a";
+    const fs::path out_p = dir / "co64_out.m4a";
+
+    // build 4 real aac-lc samples (each with 20B id_fil padding)
+    std::vector<std::vector<uint8_t>> samples;
+    std::vector<uint8_t> mdat_payload;
+    for (int i = 0; i < 4; ++i) {
+        samples.push_back(make_silent_sce_rdb(20));
+        append_vec(mdat_payload, samples.back());
+    }
+
+    // ftyp box
+    const auto ftyp = make_box("ftyp", {'M','4','A',' ', 0,0,0,0, 'M','4','A',' ','i','s','o','m'});
+    // largesize (16-byte header) mdat placed right after ftyp
+    const auto mdat = make_box("mdat", mdat_payload, true);
+    const uint64_t chunk_off = ftyp.size() + 16u;
+
+    // minimal esds with AudioSpecificConfig = 0x11 0x88 (AOT=2, sf_idx=3 48kHz, ch=1, frameLen=0)
+    const std::vector<uint8_t> esds_p = {
+        0,0,0,0, // fullbox version+flags
+        0x03, 0x19, 0x00, 0x01, 0x00,
+        0x04, 0x11, 0x40, 0x15, 0,0,0, 0,0,0,0, 0,0,0,0,
+        0x05, 0x02, 0x11, 0x88,
+        0x06, 0x01, 0x02
+    };
+    const auto esds = make_box("esds", esds_p);
+    std::vector<uint8_t> mp4a_p(28, 0); // 36 - 8 header = 28 bytes v0 sound entry
+    mp4a_p[7] = 1; // data_reference_index = 1
+    append_vec(mp4a_p, esds);
+    const auto mp4a = make_box("mp4a", mp4a_p);
+
+    std::vector<uint8_t> stsd_p(8, 0);
+    write_be32(stsd_p.data() + 4, 1u);
+    append_vec(stsd_p, mp4a);
+    const auto stsd = make_box("stsd", stsd_p);
+
+    std::vector<uint8_t> stsz_p(12 + 4 * samples.size(), 0);
+    write_be32(stsz_p.data() + 8, static_cast<uint32_t>(samples.size()));
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        write_be32(stsz_p.data() + 12 + i * 4u, static_cast<uint32_t>(samples[i].size()));
+    }
+    const auto stsz = make_box("stsz", stsz_p);
+
+    std::vector<uint8_t> stsc_p(20, 0);
+    write_be32(stsc_p.data() + 4, 1u); // 1 entry
+    write_be32(stsc_p.data() + 8, 1u); // first_chunk = 1
+    write_be32(stsc_p.data() + 12, static_cast<uint32_t>(samples.size()));
+    write_be32(stsc_p.data() + 16, 1u);
+    const auto stsc = make_box("stsc", stsc_p);
+
+    std::vector<uint8_t> co64_p(16, 0);
+    write_be32(co64_p.data() + 4, 1u); // 1 chunk
+    write_be64(co64_p.data() + 8, chunk_off);
+    const auto co64 = make_box("co64", co64_p);
+
+    std::vector<uint8_t> stbl_p;
+    append_vec(stbl_p, stsd);
+    append_vec(stbl_p, stsz);
+    append_vec(stbl_p, stsc);
+    append_vec(stbl_p, co64);
+    const auto stbl = make_box("stbl", stbl_p);
+    const auto minf = make_box("minf", stbl);
+    const auto mdia = make_box("mdia", minf);
+    const auto trak = make_box("trak", mdia);
+
+    // nested moov/udta/meta/free padding (100 bytes)
+    std::vector<uint8_t> meta_p(4, 0); // fullbox version+flags = 0
+    append_vec(meta_p, make_box("free", std::vector<uint8_t>(100, 0)));
+    const auto udta = make_box("udta", make_box("meta", meta_p));
+
+    std::vector<uint8_t> moov_p;
+    append_vec(moov_p, trak);
+    append_vec(moov_p, udta);
+    const auto moov = make_box("moov", moov_p);
+
+    std::vector<uint8_t> file;
+    append_vec(file, ftyp);
+    append_vec(file, mdat);
+    append_vec(file, moov);
+    {
+        std::ofstream o(in_p, std::ios::binary | std::ios::trunc);
+        o.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+    }
+
+    EXPECT(detect_format(in_p) == ContainerFormat::isobmff);
+    Stats st;
+    EXPECT(pack_file(in_p, out_p, Config{}, &st));
+    EXPECT(st.format == ContainerFormat::isobmff);
+    EXPECT(st.aac_tracks == 1u);
+    EXPECT(st.frames_shrunk == 4u);
+    EXPECT(st.mp4_padding_saved_bytes == 108u);
+    EXPECT(st.output_bytes < st.input_bytes);
+    EXPECT(verify_equal(in_p, out_p));
+
+    // idempotence + atomic in-place repack
+    const fs::path inplace_p = dir / "inplace_co64.m4a";
+    fs::copy_file(in_p, inplace_p, fs::copy_options::overwrite_existing, ec);
+    EXPECT(pack_file(inplace_p, inplace_p, Config{}));
+    EXPECT(verify_equal(in_p, inplace_p));
+    EXPECT(fs::file_size(inplace_p) == st.output_bytes);
+
+    // fragmented mp4 (moof) refused cleanly
+    const fs::path frag_p = dir / "frag.mp4";
+    const fs::path frag_out = dir / "frag_out.mp4";
+    std::vector<uint8_t> frag = file;
+    append_vec(frag, make_box("moof", std::vector<uint8_t>(16, 0)));
+    {
+        std::ofstream o(frag_p, std::ios::binary | std::ios::trunc);
+        o.write(reinterpret_cast<const char*>(frag.data()), static_cast<std::streamsize>(frag.size()));
+    }
+    Config silent;
+    silent.on_message = [](MessageLevel, std::string_view) {};
+    EXPECT(!pack_file(frag_p, frag_out, silent));
+    EXPECT(!fs::exists(frag_out));
+
+    // leading free box followed by unrecognized box must stay detectable as isobmff
+    const fs::path lead_p = dir / "lead_free.mp4";
+    const fs::path lead_out = dir / "lead_free_out.mp4";
+    const auto lead_free = make_box("free", std::vector<uint8_t>(16, 0));
+    const auto unk_box = make_box("xxxx", std::vector<uint8_t>(4, 0));
+    const uint64_t lead_chunk_off = lead_free.size() + unk_box.size() + 16u;
+    std::vector<uint8_t> lead_co64_p(16, 0);
+    write_be32(lead_co64_p.data() + 4, 1u);
+    write_be64(lead_co64_p.data() + 8, lead_chunk_off);
+    std::vector<uint8_t> lead_stbl_p;
+    append_vec(lead_stbl_p, stsd);
+    append_vec(lead_stbl_p, stsz);
+    append_vec(lead_stbl_p, stsc);
+    append_vec(lead_stbl_p, make_box("co64", lead_co64_p));
+    std::vector<uint8_t> lead_moov_p;
+    append_vec(lead_moov_p, make_box("trak", make_box("mdia", make_box("minf", make_box("stbl", lead_stbl_p)))));
+    append_vec(lead_moov_p, udta);
+    std::vector<uint8_t> lead_file;
+    append_vec(lead_file, lead_free);
+    append_vec(lead_file, unk_box);
+    append_vec(lead_file, mdat);
+    append_vec(lead_file, make_box("moov", lead_moov_p));
+    {
+        std::ofstream o(lead_p, std::ios::binary | std::ios::trunc);
+        o.write(reinterpret_cast<const char*>(lead_file.data()), static_cast<std::streamsize>(lead_file.size()));
+    }
+    EXPECT(detect_format(lead_p) == ContainerFormat::isobmff);
+    EXPECT(pack_file(lead_p, lead_out, Config{}));
+    EXPECT(detect_format(lead_out) == ContainerFormat::isobmff);
+    EXPECT(verify_equal(lead_p, lead_out));
+
+    fs::remove_all(dir, ec);
+}
+
 void test_adts_id3_parallel_for_and_on_message() {
     const fs::path dir = fs::temp_directory_path() / "aacpacker_unit_test";
     std::error_code ec;
     fs::create_directories(dir, ec);
-    const fs::path in_p = dir / "sample.aac";
-    const fs::path out_p = dir / "sample_out.aac";
+    const fs::path in_p = dir / fs::u8path("caf\xC3\xA9.aac");
+    const fs::path out_p = dir / fs::u8path("caf\xC3\xA9_out.aac");
 
-    // prepend a valid 20-byte id3v2.3 header and append a 128-byte id3v1 tag
     std::vector<uint8_t> file;
     const uint8_t id3v2[20] = {'I','D','3', 3, 0, 0, 0, 0, 0, 10, 0,0,0,0,0,0,0,0,0,0};
     file.insert(file.end(), std::begin(id3v2), std::end(id3v2));
@@ -155,7 +556,6 @@ void test_adts_id3_parallel_for_and_on_message() {
 
     EXPECT(detect_format(in_p) == ContainerFormat::adts);
 
-    // run with off-thread parallel_for and owner-thread on_message check
     const std::thread::id owner = std::this_thread::get_id();
     std::atomic<int> pf_calls{0};
     std::atomic<int> bad_thread_msgs{0};
@@ -181,7 +581,14 @@ void test_adts_id3_parallel_for_and_on_message() {
     EXPECT(st.output_bytes < st.input_bytes);
     EXPECT(verify_equal(in_p, out_p));
 
-    // verify corrupt/truncated inputs fail cleanly without creating output
+    // atomic in-place on unicode path
+    const fs::path inplace_p = dir / fs::u8path("caf\xC3\xA9_inplace.aac");
+    fs::copy_file(in_p, inplace_p, fs::copy_options::overwrite_existing, ec);
+    EXPECT(pack_file(inplace_p, inplace_p, cfg));
+    EXPECT(verify_equal(in_p, inplace_p));
+    EXPECT(fs::file_size(inplace_p) == st.output_bytes);
+
+    // corrupt/truncated input fails cleanly without creating output
     const fs::path bad_p = dir / "truncated.aac";
     const fs::path bad_out = dir / "truncated_out.aac";
     fs::remove(bad_out, ec);
@@ -199,7 +606,7 @@ void test_adts_id3_parallel_for_and_on_message() {
     EXPECT(msg_count >= 1);
     EXPECT(!fs::exists(bad_out));
 
-    // verify random junk fails cleanly
+    // random junk fails cleanly
     const fs::path junk_p = dir / "junk.bin";
     {
         std::ofstream o(junk_p, std::ios::binary | std::ios::trunc);
@@ -219,7 +626,6 @@ void test_corrupt_mp4_boxes_fail_cleanly() {
     const fs::path bad_p = dir / "bad.mp4";
     const fs::path out_p = dir / "bad_out.mp4";
 
-    // ftyp + moov claiming 2^32-1 size (overflow check)
     const uint8_t bad_mp4[] = {
         0,0,0,12,'f','t','y','p','i','s','o','m',
         0,0,0,1,'m','o','o','v', 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF
@@ -242,6 +648,10 @@ void test_corrupt_mp4_boxes_fail_cleanly() {
 int main() {
     test_bitstream_and_tables();
     test_frame_pack_and_sbr_preservation();
+    test_dse_and_pns_global_gain();
+    test_adts_crc16_recompute_and_strip();
+    test_adts_multi_rdb_passthrough();
+    test_isobmff_co64_largesize_and_inplace();
     test_adts_id3_parallel_for_and_on_message();
     test_corrupt_mp4_boxes_fail_cleanly();
     if (g_failures == 0) {

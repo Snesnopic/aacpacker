@@ -153,6 +153,23 @@ jobs:
       - name: Validation matrix
         run: bash scripts/test_matrix.sh build/bin/aacpacker
 
+  test-windows:
+    name: Unit tests (Windows)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v7
+      - name: Configure and build
+        run: |
+          cmake -B build -A x64 -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release
+      - name: Unit tests
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: CLI smoke test
+        shell: pwsh
+        run: |
+          .\build\bin\Release\aacpacker.exe --version
+          .\build\bin\Release\aacpacker.exe --help
+
   sanitizers:
     name: ASan + UBSan (Linux)
     runs-on: ubuntu-24.04
