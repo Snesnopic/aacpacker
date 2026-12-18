@@ -4,6 +4,17 @@
 #include <atomic>
 #include <cstdio>
 #include <exception>
+#include <functional>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace aacpacker::detail {
 
@@ -78,6 +89,41 @@ void run_parallel(std::size_t count, const Config& cfg,
     worker();
     for (auto& w : workers) w.join();
     if (first_exc) std::rethrow_exception(first_exc);
+}
+
+std::filesystem::path make_temp_path(const std::filesystem::path& target) {
+    static std::atomic<uint64_t> counter{0};
+    const uint64_t seq = counter.fetch_add(1, std::memory_order_relaxed);
+    const std::size_t tid = std::hash<std::thread::id>{}(std::this_thread::get_id());
+    char name[64];
+    std::snprintf(name, sizeof(name), ".aacp-%08lx-%llu.tmp",
+                  static_cast<unsigned long>(tid & 0xFFFFFFFFUL),
+                  static_cast<unsigned long long>(seq));
+    return target.parent_path() / name;
+}
+
+bool atomic_replace_file(const std::filesystem::path& tmp,
+                         const std::filesystem::path& target,
+                         std::string& err) {
+#ifdef _WIN32
+    if (!MoveFileExW(tmp.c_str(), target.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::error_code ec;
+        std::filesystem::remove(tmp, ec);
+        err = "atomic replace failed";
+        return false;
+    }
+    return true;
+#else
+    std::error_code ec;
+    std::filesystem::rename(tmp, target, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        err = "atomic rename failed";
+        return false;
+    }
+    return true;
+#endif
 }
 
 } // namespace aacpacker::detail

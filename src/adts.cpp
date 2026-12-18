@@ -153,8 +153,7 @@ bool atomic_write_bytes(const std::filesystem::path& target,
                         const std::vector<std::vector<uint8_t>>& frames,
                         const uint8_t* tail, std::size_t tail_len,
                         std::string& err) {
-    const std::filesystem::path tmp = target.parent_path() /
-        (target.filename().string() + ".aacpacker.tmp");
+    const std::filesystem::path tmp = make_temp_path(target);
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out) {
@@ -183,14 +182,7 @@ bool atomic_write_bytes(const std::filesystem::path& target,
             return false;
         }
     }
-    std::error_code ec;
-    std::filesystem::rename(tmp, target, ec);
-    if (ec) {
-        std::filesystem::remove(tmp, ec);
-        err = "atomic rename failed";
-        return false;
-    }
-    return true;
+    return atomic_replace_file(tmp, target, err);
 }
 
 } // namespace
@@ -249,14 +241,14 @@ bool pack_adts_file(const std::filesystem::path& input,
                     Stats* out_stats) {
     std::vector<uint8_t> data;
     if (!read_all_bytes(input, data)) {
-        msg.report(MessageLevel::error, "cannot read " + input.string());
+        msg.report(MessageLevel::error, "cannot read " + input.u8string());
         return false;
     }
 
     AdtsLayout layout;
     std::string err;
     if (!scan_adts_buffer(data.data(), data.size(), layout, err)) {
-        msg.report(MessageLevel::warning, "damaged ADTS (" + err + "): " + input.string());
+        msg.report(MessageLevel::warning, "damaged ADTS (" + err + "): " + input.u8string());
         return false;
     }
 
@@ -370,7 +362,7 @@ bool pack_adts_file(const std::filesystem::path& input,
             std::error_code ec;
             std::filesystem::copy_file(input, output, std::filesystem::copy_options::overwrite_existing, ec);
             if (ec) {
-                msg.report(MessageLevel::error, "cannot copy unchanged file to " + output.string());
+                msg.report(MessageLevel::error, "cannot copy unchanged file to " + output.u8string());
                 return false;
             }
         }
@@ -380,7 +372,7 @@ bool pack_adts_file(const std::filesystem::path& input,
 
     std::vector<uint8_t> head(data.begin(), data.begin() + static_cast<std::ptrdiff_t>(layout.head_tag_end));
     if (!atomic_write_bytes(output, head, out_frames, data.data() + layout.tail_tag_start, tail_len, err)) {
-        msg.report(MessageLevel::error, err + ": " + output.string());
+        msg.report(MessageLevel::error, err + ": " + output.u8string());
         return false;
     }
 

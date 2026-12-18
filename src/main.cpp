@@ -29,55 +29,75 @@ void print_help() {
         "      --version              print version and exit\n");
 }
 
-} // namespace
+bool to_ascii_flag(const std::filesystem::path& p, std::string& out) {
+#ifdef _WIN32
+    const std::wstring& w = p.native();
+    out.clear();
+    out.reserve(w.size());
+    for (wchar_t ch : w) {
+        if (static_cast<unsigned int>(ch) > 0x7Fu) return false;
+        out.push_back(static_cast<char>(ch));
+    }
+    return true;
+#else
+    out = p.native();
+    return true;
+#endif
+}
 
-int main(int argc, char** argv) {
+int run_cli(const std::vector<std::filesystem::path>& args) {
     aacpacker::Config cfg;
     bool verify_mode = false;
-    std::vector<std::string> pos;
+    std::vector<std::filesystem::path> pos;
 
-    for (int i = 1; i < argc; ++i) {
-        const std::string arg = argv[i];
-        if (arg == "-h" || arg == "--help") {
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        std::string arg;
+        const bool ascii = to_ascii_flag(args[i], arg);
+        if (ascii && (arg == "-h" || arg == "--help")) {
             print_help();
             return EXIT_SUCCESS;
         }
-        if (arg == "--version") {
+        if (ascii && arg == "--version") {
             std::printf("aacpacker %s\n", AACPACKER_VERSION);
             return EXIT_SUCCESS;
         }
-        if (arg == "-v" || arg == "--verbose") {
+        if (ascii && (arg == "-v" || arg == "--verbose")) {
             cfg.verbose = true;
-        } else if (arg == "--strip-crc") {
+        } else if (ascii && arg == "--strip-crc") {
             cfg.keep_crc = false;
-        } else if (arg == "--no-strip-mp4-padding") {
+        } else if (ascii && arg == "--no-strip-mp4-padding") {
             cfg.strip_mp4_padding = false;
-        } else if (arg == "--no-verify") {
+        } else if (ascii && arg == "--no-verify") {
             cfg.verify = false;
-        } else if (arg == "--verify") {
+        } else if (ascii && arg == "--verify") {
             verify_mode = true;
-        } else if (arg == "-t" || arg == "--threads") {
-            if (i + 1 >= argc) {
+        } else if (ascii && (arg == "-t" || arg == "--threads")) {
+            if (i + 1u >= args.size()) {
                 std::fprintf(stderr, "Error: %s requires an argument\n", arg.c_str());
                 return EXIT_FAILURE;
             }
+            std::string val_str;
+            if (!to_ascii_flag(args[++i], val_str)) {
+                std::fprintf(stderr, "Error: invalid thread count\n");
+                return EXIT_FAILURE;
+            }
             char* end = nullptr;
-            const long v = std::strtol(argv[++i], &end, 10);
+            const long v = std::strtol(val_str.c_str(), &end, 10);
             if (!end || *end != '\0' || v < 0 || v > 1024) {
                 std::fprintf(stderr, "Error: invalid thread count\n");
                 return EXIT_FAILURE;
             }
             cfg.max_threads = static_cast<unsigned>(v);
-        } else if (!arg.empty() && arg[0] == '-') {
+        } else if (ascii && !arg.empty() && arg[0] == '-') {
             std::fprintf(stderr, "Error: unknown option '%s'\n", arg.c_str());
             return EXIT_FAILURE;
         } else {
-            pos.push_back(arg);
+            pos.push_back(args[i]);
         }
     }
 
     if (verify_mode) {
-        if (pos.size() != 2) {
+        if (pos.size() != 2u) {
             std::fprintf(stderr, "Error: --verify requires two file paths\n");
             return EXIT_FAILURE;
         }
@@ -86,13 +106,13 @@ int main(int argc, char** argv) {
         return ok ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 
-    if (pos.empty() || pos.size() > 2) {
+    if (pos.empty() || pos.size() > 2u) {
         print_help();
         return EXIT_FAILURE;
     }
 
-    const std::filesystem::path input = pos[0];
-    const std::filesystem::path output = (pos.size() == 2) ? std::filesystem::path(pos[1]) : input;
+    const std::filesystem::path& input = pos[0];
+    const std::filesystem::path& output = (pos.size() == 2u) ? pos[1] : input;
 
     aacpacker::Stats st;
     if (!aacpacker::pack_file(input, output, cfg, &st)) {
@@ -105,9 +125,10 @@ int main(int argc, char** argv) {
             : 0.0;
         const char* fmt = (st.format == aacpacker::ContainerFormat::adts) ? "ADTS"
                         : (st.format == aacpacker::ContainerFormat::isobmff) ? "ISOBMFF" : "UNKNOWN";
+        const std::string fname = input.filename().u8string();
         std::printf("%s [%s]: %llu -> %llu bytes (-%.2f%%) | frames=%llu/%llu shrunk=%llu\n"
                     "  FIL=%.1fKB DP=%.1fKB SFB=%.1fKB TNS=%.1fKB GG=%.1fKB GRP=%.1fKB CW=%.1fKB MS=%.1fKB MP4pad=%lluB SBR=%llu\n",
-                    input.filename().string().c_str(),
+                    fname.c_str(),
                     fmt,
                     static_cast<unsigned long long>(st.input_bytes),
                     static_cast<unsigned long long>(st.output_bytes),
@@ -128,3 +149,21 @@ int main(int argc, char** argv) {
     }
     return EXIT_SUCCESS;
 }
+
+} // namespace
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t** argv) {
+    std::vector<std::filesystem::path> args;
+    args.reserve(argc > 1 ? static_cast<std::size_t>(argc - 1) : 0u);
+    for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
+    return run_cli(args);
+}
+#else
+int main(int argc, char** argv) {
+    std::vector<std::filesystem::path> args;
+    args.reserve(argc > 1 ? static_cast<std::size_t>(argc - 1) : 0u);
+    for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
+    return run_cli(args);
+}
+#endif

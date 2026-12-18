@@ -581,12 +581,12 @@ bool pack_isobmff_file(const std::filesystem::path& input,
                        Stats* out_stats) {
     std::ifstream in(input, std::ios::binary | std::ios::ate);
     if (!in) {
-        msg.report(MessageLevel::error, "cannot open " + input.string());
+        msg.report(MessageLevel::error, "cannot open " + input.u8string());
         return false;
     }
     const std::streampos end_pos = in.tellg();
     if (end_pos <= 0) {
-        msg.report(MessageLevel::warning, "empty file: " + input.string());
+        msg.report(MessageLevel::warning, "empty file: " + input.u8string());
         return false;
     }
     const uint64_t file_size = static_cast<uint64_t>(end_pos);
@@ -595,7 +595,7 @@ bool pack_isobmff_file(const std::filesystem::path& input,
     std::vector<Box> top;
     std::string err;
     if (!parse_boxes_stream(in, 0, file_size, top, err)) {
-        msg.report(MessageLevel::warning, "damaged ISOBMFF (" + err + "): " + input.string());
+        msg.report(MessageLevel::warning, "damaged ISOBMFF (" + err + "): " + input.u8string());
         return false;
     }
 
@@ -607,7 +607,7 @@ bool pack_isobmff_file(const std::filesystem::path& input,
         if (top[i].is("moof")) has_moof = true;
         else if (top[i].is("moov")) {
             if (moov_idx >= 0) {
-                msg.report(MessageLevel::warning, "multiple moov boxes, skipping: " + input.string());
+                msg.report(MessageLevel::warning, "multiple moov boxes, skipping: " + input.u8string());
                 return false;
             }
             moov_idx = static_cast<int>(i);
@@ -618,16 +618,16 @@ bool pack_isobmff_file(const std::filesystem::path& input,
     }
 
     if (has_moof) {
-        msg.report(MessageLevel::warning, "fragmented ISOBMFF (moof), left untouched: " + input.string());
+        msg.report(MessageLevel::warning, "fragmented ISOBMFF (moof), left untouched: " + input.u8string());
         return false;
     }
     if (moov_idx < 0) {
-        msg.report(MessageLevel::warning, "missing moov box: " + input.string());
+        msg.report(MessageLevel::warning, "missing moov box: " + input.u8string());
         return false;
     }
     const Box& moov_box = top[static_cast<std::size_t>(moov_idx)];
     if (moov_box.total_size > kMaxMoovBytes) {
-        msg.report(MessageLevel::warning, "moov box too large, skipping: " + input.string());
+        msg.report(MessageLevel::warning, "moov box too large, skipping: " + input.u8string());
         return false;
     }
 
@@ -635,13 +635,13 @@ bool pack_isobmff_file(const std::filesystem::path& input,
     in.seekg(static_cast<std::streamoff>(moov_box.start));
     in.read(reinterpret_cast<char*>(moov_orig.data()), static_cast<std::streamsize>(moov_orig.size()));
     if (!in) {
-        msg.report(MessageLevel::error, "cannot read moov from " + input.string());
+        msg.report(MessageLevel::error, "cannot read moov from " + input.u8string());
         return false;
     }
 
     std::vector<Box> moov_children;
     if (!parse_boxes_mem(moov_orig.data(), moov_box.start, moov_box.payload_start(), moov_box.end(), moov_children)) {
-        msg.report(MessageLevel::warning, "malformed moov box: " + input.string());
+        msg.report(MessageLevel::warning, "malformed moov box: " + input.u8string());
         return false;
     }
 
@@ -650,11 +650,11 @@ bool pack_isobmff_file(const std::filesystem::path& input,
         if (!mc.is("trak")) continue;
         TrackInfo tr;
         if (!parse_track(moov_orig.data(), moov_box.start, mc, tr, err)) {
-            msg.report(MessageLevel::warning, "damaged track (" + err + "): " + input.string());
+            msg.report(MessageLevel::warning, "damaged track (" + err + "): " + input.u8string());
             return false;
         }
         if (tr.external_dref || tr.has_saio || tr.encrypted) {
-            msg.report(MessageLevel::warning, "unsupported track feature (external dref/DRM), skipping: " + input.string());
+            msg.report(MessageLevel::warning, "unsupported track feature (external dref/DRM), skipping: " + input.u8string());
             return false;
         }
         // skip repacking aac tracks with constant sample size or stz2, still preserve them
@@ -664,7 +664,7 @@ bool pack_isobmff_file(const std::filesystem::path& input,
 
     std::vector<ChunkRef> chunks;
     if (!build_track_chunks(tracks, mdats, file_size, chunks, err)) {
-        msg.report(MessageLevel::warning, "unsupported ISOBMFF layout (" + err + "): " + input.string());
+        msg.report(MessageLevel::warning, "unsupported ISOBMFF layout (" + err + "): " + input.u8string());
         return false;
     }
 
@@ -727,7 +727,7 @@ bool pack_isobmff_file(const std::filesystem::path& input,
                     in.read(reinterpret_cast<char*>(orig_samples[sidx].data()),
                             static_cast<std::streamsize>(ssz));
                     if (!in) {
-                        msg.report(MessageLevel::error, "cannot read AAC sample from " + input.string());
+                        msg.report(MessageLevel::error, "cannot read AAC sample from " + input.u8string());
                         return false;
                     }
                 }
@@ -812,7 +812,7 @@ bool pack_isobmff_file(const std::filesystem::path& input,
             std::error_code ec;
             std::filesystem::copy_file(input, output, std::filesystem::copy_options::overwrite_existing, ec);
             if (ec) {
-                msg.report(MessageLevel::error, "cannot copy unchanged file to " + output.string());
+                msg.report(MessageLevel::error, "cannot copy unchanged file to " + output.u8string());
                 return false;
             }
         }
@@ -929,13 +929,12 @@ bool pack_isobmff_file(const std::filesystem::path& input,
     }
 
     // stream-write output to temporary file then atomically rename
-    const std::filesystem::path tmp = output.parent_path() /
-        (output.filename().string() + ".aacpacker.tmp");
+    const std::filesystem::path tmp = make_temp_path(output);
     std::vector<char> sbuf(kStreamBufBytes);
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out) {
-            msg.report(MessageLevel::error, "cannot open temporary file for writing: " + tmp.string());
+            msg.report(MessageLevel::error, "cannot open temporary file for writing: " + tmp.u8string());
             return false;
         }
         for (std::size_t i = 0; i < top.size(); ++i) {
@@ -993,18 +992,15 @@ bool pack_isobmff_file(const std::filesystem::path& input,
             out.close();
             std::error_code ec;
             std::filesystem::remove(tmp, ec);
-            msg.report(MessageLevel::error, "failed writing ISOBMFF output: " + output.string());
+            msg.report(MessageLevel::error, "failed writing ISOBMFF output: " + output.u8string());
             return false;
         }
     }
 
     // close input before atomic rename (required on windows for in-place)
     in.close();
-    std::error_code ec;
-    std::filesystem::rename(tmp, output, ec);
-    if (ec) {
-        std::filesystem::remove(tmp, ec);
-        msg.report(MessageLevel::error, "atomic rename failed: " + output.string());
+    if (!atomic_replace_file(tmp, output, err)) {
+        msg.report(MessageLevel::error, err + ": " + output.u8string());
         return false;
     }
 

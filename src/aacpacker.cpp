@@ -23,7 +23,7 @@ bool pack_file(const std::filesystem::path& input,
     } else if (fmt == ContainerFormat::adts) {
         ok = detail::pack_adts_file(input, output, cfg, msg, out_stats);
     } else {
-        msg.report(MessageLevel::warning, "unrecognized AAC/ISOBMFF format: " + input.string());
+        msg.report(MessageLevel::warning, "unrecognized AAC/ISOBMFF format: " + input.u8string());
         ok = false;
     }
     msg.flush();

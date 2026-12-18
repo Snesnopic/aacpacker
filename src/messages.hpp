@@ -30,6 +30,11 @@ private:
 void run_parallel(std::size_t count, const Config& cfg,
                   const std::function<void(std::size_t)>& body);
 
+std::filesystem::path make_temp_path(const std::filesystem::path& target);
+bool atomic_replace_file(const std::filesystem::path& tmp,
+                         const std::filesystem::path& target,
+                         std::string& err);
+
 } // namespace aacpacker::detail
 
 #endif // AACPACKER_MESSAGES_HPP
