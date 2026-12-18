@@ -1,0 +1,10 @@
+add_executable(aacpacker_tests unit_tests.cpp)
+target_link_libraries(aacpacker_tests PRIVATE aacpacker_lib)
+target_include_directories(aacpacker_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+if(MSVC)
+    target_compile_options(aacpacker_tests PRIVATE /W4 /permissive-)
+else()
+    target_compile_options(aacpacker_tests PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow)
+endif()
+
+add_test(NAME aacpacker_tests COMMAND aacpacker_tests)

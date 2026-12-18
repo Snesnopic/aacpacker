@@ -1,0 +1,7 @@
+build/
+build-*/
+cmake-build-*/
+.DS_Store
+*.o
+*.a
+*.tmp

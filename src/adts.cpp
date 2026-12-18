@@ -1,0 +1,413 @@
+#include "adts.hpp"
+#include "bitstream.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <fstream>
+#include <vector>
+
+namespace aacpacker::detail {
+
+namespace {
+
+struct AdtsFrameRef {
+    std::size_t offset = 0;
+    std::size_t frame_len = 0;
+    std::size_t hdr_len = 0;
+    bool protection_absent = true;
+    int profile = 0;
+    int sf_idx = 0;
+    int chan_cfg = 0;
+    int num_rdb = 0;
+};
+
+struct AdtsLayout {
+    std::size_t head_tag_end = 0;
+    std::size_t tail_tag_start = 0;
+    std::vector<AdtsFrameRef> frames;
+};
+
+std::size_t skip_id3v2(const uint8_t* data, std::size_t size) {
+    std::size_t pos = 0;
+    while (pos + 10 <= size && data[pos] == 'I' && data[pos + 1] == 'D' && data[pos + 2] == '3') {
+        if (data[pos + 3] == 0xFF || data[pos + 4] == 0xFF) break;
+        if ((data[pos + 6] | data[pos + 7] | data[pos + 8] | data[pos + 9]) & 0x80u) break;
+        const std::size_t tag_len =
+            (static_cast<std::size_t>(data[pos + 6]) << 21u) |
+            (static_cast<std::size_t>(data[pos + 7]) << 14u) |
+            (static_cast<std::size_t>(data[pos + 8]) << 7u) |
+            static_cast<std::size_t>(data[pos + 9]);
+        const std::size_t footer = (data[pos + 5] & 0x10u) ? 10u : 0u;
+        const std::size_t total = 10u + tag_len + footer;
+        if (total > size - pos) return size + 1; // truncated id3v2
+        pos += total;
+    }
+    return pos;
+}
+
+std::size_t find_tail_tags(const uint8_t* data, std::size_t audio_start, std::size_t size) {
+    std::size_t end = size;
+    // id3v1 (128 bytes starting with "TAG")
+    if (end >= audio_start + 128 && std::memcmp(data + end - 128, "TAG", 3) == 0) {
+        end -= 128;
+    }
+    // apev2 footer (32 bytes starting with "APETAGEX")
+    if (end >= audio_start + 32 && std::memcmp(data + end - 32, "APETAGEX", 8) == 0) {
+        const uint8_t* f = data + end - 32;
+        const uint32_t ver = static_cast<uint32_t>(f[8]) | (static_cast<uint32_t>(f[9]) << 8u) |
+                             (static_cast<uint32_t>(f[10]) << 16u) | (static_cast<uint32_t>(f[11]) << 24u);
+        const uint32_t ape_sz = static_cast<uint32_t>(f[12]) | (static_cast<uint32_t>(f[13]) << 8u) |
+                                (static_cast<uint32_t>(f[14]) << 16u) | (static_cast<uint32_t>(f[15]) << 24u);
+        const uint32_t flags = static_cast<uint32_t>(f[20]) | (static_cast<uint32_t>(f[21]) << 8u) |
+                               (static_cast<uint32_t>(f[22]) << 16u) | (static_cast<uint32_t>(f[23]) << 24u);
+        if (ver == 2000u && ape_sz >= 32u) {
+            const std::size_t header_extra = (flags & (1u << 31u)) ? 32u : 0u;
+            const std::size_t total = static_cast<std::size_t>(ape_sz) + header_extra;
+            if (total <= end - audio_start) end -= total;
+        }
+    }
+    return end;
+}
+
+bool parse_adts_header(const uint8_t* p, std::size_t avail, AdtsFrameRef& ref, std::size_t offset) {
+    if (avail < 7) return false;
+    if (p[0] != 0xFFu || (p[1] & 0xF6u) != 0xF0u) return false;
+    const bool protection_absent = (p[1] & 1u) != 0;
+    const int profile = static_cast<int>((p[2] >> 6u) & 3u);
+    const int sf_idx = static_cast<int>((p[2] >> 2u) & 0xFu);
+    const int chan_cfg = static_cast<int>(((p[2] & 1u) << 2u) | ((p[3] >> 6u) & 3u));
+    const std::size_t frame_len =
+        (static_cast<std::size_t>(p[3] & 3u) << 11u) |
+        (static_cast<std::size_t>(p[4]) << 3u) |
+        static_cast<std::size_t>(p[5] >> 5u);
+    const int num_rdb = static_cast<int>(p[6] & 3u);
+    const std::size_t hdr_len = protection_absent ? 7u : 9u;
+    if (sf_idx > 12 || frame_len < hdr_len || frame_len > avail) return false;
+
+    ref.offset = offset;
+    ref.frame_len = frame_len;
+    ref.hdr_len = hdr_len;
+    ref.protection_absent = protection_absent;
+    ref.profile = profile;
+    ref.sf_idx = sf_idx;
+    ref.chan_cfg = chan_cfg;
+    ref.num_rdb = num_rdb;
+    return true;
+}
+
+bool scan_adts_buffer(const uint8_t* data, std::size_t size, AdtsLayout& layout, std::string& err) {
+    const std::size_t start = skip_id3v2(data, size);
+    if (start > size) {
+        err = "truncated ID3v2 tag";
+        return false;
+    }
+    const std::size_t end = find_tail_tags(data, start, size);
+    layout.head_tag_end = start;
+    layout.tail_tag_start = end;
+    layout.frames.clear();
+
+    std::size_t pos = start;
+    while (pos < end) {
+        AdtsFrameRef ref;
+        if (!parse_adts_header(data + pos, end - pos, ref, pos)) {
+            err = "invalid or truncated ADTS frame at byte " + std::to_string(pos);
+            return false;
+        }
+        layout.frames.push_back(ref);
+        pos += ref.frame_len;
+    }
+    if (layout.frames.empty()) {
+        err = "no ADTS frames found";
+        return false;
+    }
+    return true;
+}
+
+bool read_all_bytes(const std::filesystem::path& path, std::vector<uint8_t>& buf) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) return false;
+    const std::streampos end_pos = in.tellg();
+    if (end_pos < 0) return false;
+    buf.resize(static_cast<std::size_t>(end_pos));
+    in.seekg(0);
+    if (!buf.empty()) {
+        in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    }
+    return in.good() || in.eof();
+}
+
+void build_adts_header(uint8_t* dst, const uint8_t* orig_hdr, std::size_t new_frame_len,
+                       bool strip_crc) {
+    std::memcpy(dst, orig_hdr, 7);
+    if (strip_crc) dst[1] |= 1u;
+    dst[3] = static_cast<uint8_t>((dst[3] & 0xFCu) | ((new_frame_len >> 11u) & 0x03u));
+    dst[4] = static_cast<uint8_t>((new_frame_len >> 3u) & 0xFFu);
+    dst[5] = static_cast<uint8_t>(((new_frame_len & 0x07u) << 5u) | 0x1Fu);
+    dst[6] = static_cast<uint8_t>((dst[6] & 0x03u) | 0xFCu);
+}
+
+bool atomic_write_bytes(const std::filesystem::path& target,
+                        const std::vector<uint8_t>& head,
+                        const std::vector<std::vector<uint8_t>>& frames,
+                        const uint8_t* tail, std::size_t tail_len,
+                        std::string& err) {
+    const std::filesystem::path tmp = target.parent_path() /
+        (target.filename().string() + ".aacpacker.tmp");
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            err = "cannot open temporary file for writing";
+            return false;
+        }
+        if (!head.empty()) {
+            out.write(reinterpret_cast<const char*>(head.data()),
+                      static_cast<std::streamsize>(head.size()));
+        }
+        for (const auto& f : frames) {
+            if (!f.empty()) {
+                out.write(reinterpret_cast<const char*>(f.data()),
+                          static_cast<std::streamsize>(f.size()));
+            }
+        }
+        if (tail_len > 0) {
+            out.write(reinterpret_cast<const char*>(tail), static_cast<std::streamsize>(tail_len));
+        }
+        out.flush();
+        if (!out) {
+            out.close();
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            err = "write failed";
+            return false;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, target, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        err = "atomic rename failed";
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+bool is_adts_file(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    std::vector<uint8_t> head(65536);
+    in.read(reinterpret_cast<char*>(head.data()), static_cast<std::streamsize>(head.size()));
+    const std::size_t n = static_cast<std::size_t>(in.gcount());
+    if (n < 7) return false;
+
+    std::size_t pos = skip_id3v2(head.data(), n);
+    if (pos >= n) {
+        // id3v2 larger than 64 KiB: seek past it
+        in.clear();
+        std::vector<uint8_t> hdr(10);
+        in.seekg(0);
+        std::size_t tag_pos = 0;
+        while (true) {
+            in.seekg(static_cast<std::streamoff>(tag_pos));
+            in.read(reinterpret_cast<char*>(hdr.data()), 10);
+            if (in.gcount() != 10 || std::memcmp(hdr.data(), "ID3", 3) != 0) break;
+            if ((hdr[6] | hdr[7] | hdr[8] | hdr[9]) & 0x80u) return false;
+            const std::size_t tag_len =
+                (static_cast<std::size_t>(hdr[6]) << 21u) |
+                (static_cast<std::size_t>(hdr[7]) << 14u) |
+                (static_cast<std::size_t>(hdr[8]) << 7u) |
+                static_cast<std::size_t>(hdr[9]);
+            const std::size_t footer = (hdr[5] & 0x10u) ? 10u : 0u;
+            tag_pos += 10u + tag_len + footer;
+        }
+        in.clear();
+        in.seekg(static_cast<std::streamoff>(tag_pos));
+        in.read(reinterpret_cast<char*>(head.data()), static_cast<std::streamsize>(head.size()));
+        const std::size_t m = static_cast<std::size_t>(in.gcount());
+        if (m < 7) return false;
+        AdtsFrameRef r1;
+        if (!parse_adts_header(head.data(), m, r1, 0)) return false;
+        if (r1.frame_len == m) return true;
+        AdtsFrameRef r2;
+        return parse_adts_header(head.data() + r1.frame_len, m - r1.frame_len, r2, r1.frame_len);
+    }
+
+    AdtsFrameRef r1;
+    if (!parse_adts_header(head.data() + pos, n - pos, r1, pos)) return false;
+    if (pos + r1.frame_len == n) return true;
+    AdtsFrameRef r2;
+    return parse_adts_header(head.data() + pos + r1.frame_len, n - pos - r1.frame_len, r2, pos + r1.frame_len);
+}
+
+bool pack_adts_file(const std::filesystem::path& input,
+                    const std::filesystem::path& output,
+                    const Config& cfg,
+                    Messages& msg,
+                    Stats* out_stats) {
+    std::vector<uint8_t> data;
+    if (!read_all_bytes(input, data)) {
+        msg.report(MessageLevel::error, "cannot read " + input.string());
+        return false;
+    }
+
+    AdtsLayout layout;
+    std::string err;
+    if (!scan_adts_buffer(data.data(), data.size(), layout, err)) {
+        msg.report(MessageLevel::warning, "damaged ADTS (" + err + "): " + input.string());
+        return false;
+    }
+
+    const std::size_t n_frames = layout.frames.size();
+    std::vector<std::vector<uint8_t>> out_frames(n_frames);
+    constexpr std::size_t kBatch = 256;
+    const std::size_t n_batches = (n_frames + kBatch - 1u) / kBatch;
+    std::vector<Stats> batch_stats(n_batches);
+
+    run_parallel(n_batches, cfg, [&](std::size_t b) {
+        const std::size_t lo = b * kBatch;
+        const std::size_t hi = std::min(lo + kBatch, n_frames);
+        auto& bs = batch_stats[b];
+        for (std::size_t i = lo; i < hi; ++i) {
+            const auto& f = layout.frames[i];
+            const uint8_t* fptr = data.data() + f.offset;
+            bs.frames_total++;
+
+            const bool can_touch_crc = f.protection_absent || !cfg.keep_crc;
+            if (f.profile != 1 || f.num_rdb != 0 || !can_touch_crc) {
+                bs.frames_skipped++;
+                out_frames[i].assign(fptr, fptr + f.frame_len);
+                continue;
+            }
+
+            const uint8_t* payload = fptr + f.hdr_len;
+            const std::size_t payload_len = f.frame_len - f.hdr_len;
+            FrameResult fr = pack_frame(payload, payload_len, f.sf_idx, cfg);
+            if (!fr.parsed) {
+                bs.frames_skipped++;
+                out_frames[i].assign(fptr, fptr + f.frame_len);
+                continue;
+            }
+
+            bs.frames_parsed++;
+            bs.fil_saved_bits += fr.fil_saved_bits;
+            bs.dp_saved_bits += fr.dp_saved_bits;
+            bs.sfb_saved_bits += fr.sfb_saved_bits;
+            bs.tns_saved_bits += fr.tns_saved_bits;
+            bs.gg_saved_bits += fr.gg_saved_bits;
+            bs.cw_saved_bits += fr.cw_saved_bits;
+            bs.ms_saved_bits += fr.ms_saved_bits;
+            bs.group_merge_saved_bits += fr.group_merge_saved_bits;
+            bs.sbr_fil_preserved += fr.sbr_fil_preserved;
+
+            const bool strip_crc = !f.protection_absent && !cfg.keep_crc;
+            const std::size_t new_hdr_len = 7u;
+            const std::size_t new_len = new_hdr_len + fr.data.size();
+            if (new_len >= f.frame_len || new_len > 8191u) {
+                out_frames[i].assign(fptr, fptr + f.frame_len);
+                continue;
+            }
+
+            bs.frames_shrunk++;
+            out_frames[i].resize(new_len);
+            build_adts_header(out_frames[i].data(), fptr, new_len, strip_crc);
+            std::memcpy(out_frames[i].data() + new_hdr_len, fr.data.data(), fr.data.size());
+        }
+    });
+
+    Stats st;
+    st.format = ContainerFormat::adts;
+    st.input_bytes = data.size();
+    st.aac_tracks = 1;
+    for (const auto& bs : batch_stats) {
+        st.frames_total += bs.frames_total;
+        st.frames_parsed += bs.frames_parsed;
+        st.frames_shrunk += bs.frames_shrunk;
+        st.frames_skipped += bs.frames_skipped;
+        st.fil_saved_bits += bs.fil_saved_bits;
+        st.dp_saved_bits += bs.dp_saved_bits;
+        st.sfb_saved_bits += bs.sfb_saved_bits;
+        st.tns_saved_bits += bs.tns_saved_bits;
+        st.gg_saved_bits += bs.gg_saved_bits;
+        st.cw_saved_bits += bs.cw_saved_bits;
+        st.ms_saved_bits += bs.ms_saved_bits;
+        st.group_merge_saved_bits += bs.group_merge_saved_bits;
+        st.sbr_fil_preserved += bs.sbr_fil_preserved;
+    }
+
+    const std::size_t tail_len = data.size() - layout.tail_tag_start;
+    uint64_t new_total = layout.head_tag_end + tail_len;
+    for (const auto& f : out_frames) new_total += f.size();
+
+    if (new_total >= data.size()) {
+        st.output_bytes = data.size();
+        if (input != output) {
+            std::error_code ec;
+            std::filesystem::copy_file(input, output, std::filesystem::copy_options::overwrite_existing, ec);
+            if (ec) {
+                msg.report(MessageLevel::error, "cannot copy unchanged file to " + output.string());
+                return false;
+            }
+        }
+        if (out_stats) *out_stats = st;
+        return true;
+    }
+
+    std::vector<uint8_t> head(data.begin(), data.begin() + static_cast<std::ptrdiff_t>(layout.head_tag_end));
+    if (!atomic_write_bytes(output, head, out_frames, data.data() + layout.tail_tag_start, tail_len, err)) {
+        msg.report(MessageLevel::error, err + ": " + output.string());
+        return false;
+    }
+
+    st.output_bytes = new_total;
+    if (out_stats) *out_stats = st;
+    return true;
+}
+
+bool verify_adts_equal(const std::filesystem::path& a,
+                       const std::filesystem::path& b,
+                       Messages& msg) {
+    std::vector<uint8_t> da, db;
+    if (!read_all_bytes(a, da) || !read_all_bytes(b, db)) {
+        msg.report(MessageLevel::error, "verify_equal: cannot read ADTS input");
+        return false;
+    }
+    AdtsLayout la, lb;
+    std::string ea, eb;
+    if (!scan_adts_buffer(da.data(), da.size(), la, ea) ||
+        !scan_adts_buffer(db.data(), db.size(), lb, eb)) {
+        return false;
+    }
+    if (la.head_tag_end != lb.head_tag_end ||
+        (la.head_tag_end > 0 && std::memcmp(da.data(), db.data(), la.head_tag_end) != 0)) {
+        return false;
+    }
+    const std::size_t ta = da.size() - la.tail_tag_start;
+    const std::size_t tb = db.size() - lb.tail_tag_start;
+    if (ta != tb || (ta > 0 && std::memcmp(da.data() + la.tail_tag_start, db.data() + lb.tail_tag_start, ta) != 0)) {
+        return false;
+    }
+    if (la.frames.size() != lb.frames.size()) return false;
+
+    for (std::size_t i = 0; i < la.frames.size(); ++i) {
+        const auto& fa = la.frames[i];
+        const auto& fb = lb.frames[i];
+        if (fa.profile != fb.profile || fa.sf_idx != fb.sf_idx ||
+            fa.chan_cfg != fb.chan_cfg || fa.num_rdb != fb.num_rdb) {
+            return false;
+        }
+        const uint8_t* pa = da.data() + fa.offset + fa.hdr_len;
+        const uint8_t* pb = db.data() + fb.offset + fb.hdr_len;
+        const std::size_t sa = fa.frame_len - fa.hdr_len;
+        const std::size_t sb = fb.frame_len - fb.hdr_len;
+        if (fa.num_rdb != 0 || fa.profile != 1) {
+            if (sa != sb || (sa > 0 && std::memcmp(pa, pb, sa) != 0)) return false;
+        } else {
+            if (!verify_frame_equal(pa, sa, pb, sb, fa.sf_idx)) return false;
+        }
+    }
+    return true;
+}
+
+} // namespace aacpacker::detail
