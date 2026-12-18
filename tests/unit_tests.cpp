@@ -12,6 +12,11 @@
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 namespace fs = std::filesystem;
 using namespace aacpacker;
 using namespace aacpacker::detail;
@@ -928,12 +933,48 @@ void test_isobmff_iloc_hint_verifier_and_inplace_metadata() {
     write_vec(iloc_shifted_p, build_m4a(true, false, false, 0, item_tail));
     EXPECT(!verify_equal(iloc_top_p, iloc_shifted_p));
 
-    // 2. moov-level meta/iloc refused
+    // 2. moov-level meta/iloc and quicktime zero-terminated udta/meta/iloc refused
     const fs::path iloc_moov_p = dir / "iloc_moov.m4a";
     const fs::path iloc_moov_out = dir / "iloc_moov_out.m4a";
     write_vec(iloc_moov_p, build_m4a(false, true, false, 24, item_tail));
     EXPECT(!pack_file(iloc_moov_p, iloc_moov_out, silent));
     EXPECT(!fs::exists(iloc_moov_out));
+
+    // quicktime udta with trailing 4-byte zero terminator after meta/iloc
+    {
+        std::vector<uint8_t> qt_base = build_m4a(false, false, false, 24, item_tail);
+        // find moov box and replace udta with udta(meta(iloc) + 4 zero bytes)
+        std::size_t moov_off = 0;
+        while (moov_off + 8 <= qt_base.size()) {
+            const uint32_t sz = read_be32(qt_base.data() + moov_off);
+            if (std::memcmp(qt_base.data() + moov_off + 4, "moov", 4) == 0) break;
+            moov_off += sz;
+        }
+        EXPECT(moov_off + 8 <= qt_base.size());
+        std::vector<uint8_t> iloc_b(18, 0);
+        iloc_b[0] = 0x44;
+        put_be16(iloc_b.data() + 2, 1u);
+        put_be16(iloc_b.data() + 4, 1u);
+        put_be16(iloc_b.data() + 8, 1u);
+        write_be32(iloc_b.data() + 10, 80u);
+        write_be32(iloc_b.data() + 14, static_cast<uint32_t>(item_tail.size()));
+        std::vector<uint8_t> udta_p = make_full("meta", 0, make_full("iloc", 0, iloc_b));
+        udta_p.insert(udta_p.end(), 4, 0u); // quicktime 32-bit zero terminator
+        const auto qt_udta = make_box("udta", udta_p);
+
+        const uint32_t orig_moov_sz = read_be32(qt_base.data() + moov_off);
+        std::vector<uint8_t> moov_payload(qt_base.begin() + static_cast<std::ptrdiff_t>(moov_off + 8),
+                                          qt_base.begin() + static_cast<std::ptrdiff_t>(moov_off + orig_moov_sz));
+        append_vec(moov_payload, qt_udta);
+        std::vector<uint8_t> qt_file(qt_base.begin(), qt_base.begin() + static_cast<std::ptrdiff_t>(moov_off));
+        append_vec(qt_file, make_box("moov", moov_payload));
+
+        const fs::path qt_p = dir / "qt_udta_iloc.m4a";
+        const fs::path qt_out = dir / "qt_udta_iloc_out.m4a";
+        write_vec(qt_p, qt_file);
+        EXPECT(!pack_file(qt_p, qt_out, silent));
+        EXPECT(!fs::exists(qt_out));
+    }
 
     // 3. rtp hint track refused, and verifier rejects shrunk audio next to hint track
     const fs::path hint_p = dir / "hint.mp4";
@@ -1004,6 +1045,91 @@ void test_isobmff_iloc_hint_verifier_and_inplace_metadata() {
     fs::remove_all(dir, ec);
 }
 
+void test_parallel_processes_same_folder() {
+    const fs::path dir = fs::temp_directory_path() / "aacpacker_parallel_procs";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+
+    constexpr int kFiles = 12;
+    std::vector<fs::path> origs;
+    std::vector<fs::path> targets;
+    for (int i = 0; i < kFiles; ++i) {
+        std::vector<uint8_t> dse(16, static_cast<uint8_t>(0x30 + i));
+        std::vector<uint8_t> stream;
+        for (int f = 0; f < 40; ++f) {
+            const auto frame = wrap_adts_frame(make_silent_sce_rdb(24, false, &dse, true), 3, 1);
+            stream.insert(stream.end(), frame.begin(), frame.end());
+        }
+        const fs::path op = dir / ("ref_" + std::to_string(i) + ".aac");
+        const fs::path tp = dir / ("work_" + std::to_string(i) + ".aac");
+        for (const auto& p : {op, tp}) {
+            std::ofstream o(p, std::ios::binary | std::ios::trunc);
+            o.write(reinterpret_cast<const char*>(stream.data()), static_cast<std::streamsize>(stream.size()));
+        }
+        origs.push_back(op);
+        targets.push_back(tp);
+    }
+
+    Config cfg;
+    cfg.max_threads = 1;
+    cfg.on_message = [](MessageLevel, std::string_view) {};
+
+#ifndef _WIN32
+    constexpr int kProcs = 6;
+    std::vector<pid_t> pids;
+    for (int p = 0; p < kProcs; ++p) {
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+            bool ok = true;
+            for (int i = p; i < kFiles; i += kProcs) {
+                if (!pack_file(targets[static_cast<std::size_t>(i)],
+                               targets[static_cast<std::size_t>(i)], cfg)) {
+                    ok = false;
+                }
+            }
+            ::_exit(ok ? 0 : 1);
+        }
+        EXPECT(pid > 0);
+        pids.push_back(pid);
+    }
+    for (pid_t pid : pids) {
+        int status = 0;
+        EXPECT(::waitpid(pid, &status, 0) == pid);
+        EXPECT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+#else
+    std::vector<std::thread> threads;
+    std::atomic<int> failures{0};
+    for (int i = 0; i < kFiles; ++i) {
+        threads.emplace_back([&, i]() {
+            if (!pack_file(targets[static_cast<std::size_t>(i)],
+                           targets[static_cast<std::size_t>(i)], cfg)) {
+                failures++;
+            }
+        });
+    }
+    for (auto& t : threads) t.join();
+    EXPECT(failures.load() == 0);
+#endif
+
+    // every file must have shrunk and still match its own unique original (not another file's)
+    for (int i = 0; i < kFiles; ++i) {
+        const auto idx = static_cast<std::size_t>(i);
+        EXPECT(fs::file_size(targets[idx]) < fs::file_size(origs[idx]));
+        EXPECT(verify_equal(origs[idx], targets[idx]));
+    }
+    // no leftover temp files in directory
+    int tmp_left = 0;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        const std::string name = entry.path().filename().u8string();
+        if (name.rfind(".aacp-", 0) == 0) tmp_left++;
+    }
+    EXPECT(tmp_left == 0);
+
+    fs::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1018,6 +1144,7 @@ int main() {
     test_pulse_data_and_verifier();
     test_is_ms_mask_present_and_verifier();
     test_isobmff_iloc_hint_verifier_and_inplace_metadata();
+    test_parallel_processes_same_folder();
     if (g_failures == 0) {
         std::printf("All aacpacker unit tests passed.\n");
         return EXIT_SUCCESS;
