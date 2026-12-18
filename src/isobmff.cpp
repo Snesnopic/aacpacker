@@ -245,6 +245,7 @@ struct StscEntry {
 struct TrackInfo {
     bool is_aac = false;
     int sf_idx = -1;
+    bool is_hint = false;
     bool has_stz2 = false;
     bool has_saio = false;
     bool external_dref = false;
@@ -326,6 +327,68 @@ void collect_moov_padding(const uint8_t* moov_data, uint64_t moov_start,
     }
 }
 
+bool meta_has_iloc_mem(const uint8_t* base, uint64_t base_off, const Box& meta) {
+    std::vector<Box> ch;
+    if (meta.payload_size() >= 12u &&
+        parse_boxes_mem(base, base_off, meta.payload_start() + 4u, meta.end(), ch)) {
+        for (const auto& c : ch) {
+            if (c.is("iloc")) return true;
+        }
+        return false;
+    }
+    if (parse_boxes_mem(base, base_off, meta.payload_start(), meta.end(), ch)) {
+        for (const auto& c : ch) {
+            if (c.is("iloc")) return true;
+        }
+    }
+    return false;
+}
+
+bool container_has_iloc_mem(const uint8_t* base, uint64_t base_off, const Box& parent, int depth) {
+    if (depth > kMaxBoxDepth) return false;
+    std::vector<Box> children;
+    if (!parse_boxes_mem(base, base_off, parent.payload_start(), parent.end(), children)) return false;
+    for (const auto& c : children) {
+        if (c.is("iloc")) return true;
+        if (c.is("meta")) {
+            if (meta_has_iloc_mem(base, base_off, c)) return true;
+        } else if (c.is("trak") || c.is("udta")) {
+            if (container_has_iloc_mem(base, base_off, c, depth + 1)) return true;
+        }
+    }
+    return false;
+}
+
+bool top_box_has_iloc_stream(std::ifstream& in, const Box& b, int depth) {
+    if (depth > kMaxBoxDepth) return false;
+    if (b.is("iloc")) return true;
+    std::vector<Box> ch;
+    std::string err;
+    if (b.is("meta")) {
+        if (b.payload_size() >= 12u &&
+            parse_boxes_stream(in, b.payload_start() + 4u, b.end(), ch, err)) {
+            for (const auto& c : ch) {
+                if (c.is("iloc")) return true;
+            }
+            return false;
+        }
+        if (parse_boxes_stream(in, b.payload_start(), b.end(), ch, err)) {
+            for (const auto& c : ch) {
+                if (c.is("iloc")) return true;
+            }
+        }
+        return false;
+    }
+    if (b.is("udta")) {
+        if (parse_boxes_stream(in, b.payload_start(), b.end(), ch, err)) {
+            for (const auto& c : ch) {
+                if (top_box_has_iloc_stream(in, c, depth + 1)) return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool parse_track(const uint8_t* moov_data, uint64_t moov_start, const Box& trak,
                  TrackInfo& tr, std::string& err) {
     std::vector<Box> trak_ch;
@@ -341,6 +404,11 @@ bool parse_track(const uint8_t* moov_data, uint64_t moov_start, const Box& trak,
             return false;
         }
         for (const auto& mc : mdia_ch) {
+            if (mc.is("hdlr") && mc.payload_size() >= 12u) {
+                const uint8_t* hp = moov_data + (mc.payload_start() - moov_start);
+                if (std::memcmp(hp + 8, "hint", 4) == 0) tr.is_hint = true;
+                continue;
+            }
             if (!mc.is("minf")) continue;
             std::vector<Box> minf_ch;
             if (!parse_boxes_mem(moov_data, moov_start, mc.payload_start(), mc.end(), minf_ch)) {
@@ -420,6 +488,10 @@ bool parse_track(const uint8_t* moov_data, uint64_t moov_start, const Box& trak,
                             tr.stsc[i].first_chunk = read_be32(ep);
                             tr.stsc[i].samples_per_chunk = read_be32(ep + 4);
                             tr.stsc[i].sample_desc_idx = read_be32(ep + 8);
+                            if (i > 0u && tr.stsc[i].first_chunk < tr.stsc[i - 1u].first_chunk) {
+                                err = "unsorted stsc";
+                                return false;
+                            }
                         }
                     } else if (sc.is("stco") || sc.is("co64")) {
                         if (plen < 8) { err = "truncated stco/co64"; return false; }
@@ -458,10 +530,10 @@ bool build_track_chunks(const std::vector<TrackInfo>& tracks,
 
         uint32_t sample_cursor = 0;
         const std::size_t n_chunks = tr.chunk_offsets.size();
+        std::size_t se = 0;
         for (std::size_t ci = 0; ci < n_chunks; ++ci) {
             const uint32_t chunk_num_1 = static_cast<uint32_t>(ci + 1u);
-            // find active stsc entry
-            std::size_t se = 0;
+            // advance active stsc entry monotonically across chunks
             while (se + 1u < tr.stsc.size() && tr.stsc[se + 1u].first_chunk <= chunk_num_1) ++se;
             if (tr.stsc[se].first_chunk > chunk_num_1) { err = "invalid stsc first_chunk"; return false; }
             const uint32_t spc = tr.stsc[se].samples_per_chunk;
@@ -603,6 +675,7 @@ bool pack_isobmff_file(const std::filesystem::path& input,
     std::vector<Box> mdats;
     std::vector<std::size_t> mdat_top_indices;
     bool has_moof = false;
+    bool has_iloc = false;
     for (std::size_t i = 0; i < top.size(); ++i) {
         if (top[i].is("moof")) has_moof = true;
         else if (top[i].is("moov")) {
@@ -614,11 +687,17 @@ bool pack_isobmff_file(const std::filesystem::path& input,
         } else if (top[i].is("mdat")) {
             mdats.push_back(top[i]);
             mdat_top_indices.push_back(i);
+        } else if (top[i].is("meta") || top[i].is("udta") || top[i].is("iloc")) {
+            if (top_box_has_iloc_stream(in, top[i], 0)) has_iloc = true;
         }
     }
 
     if (has_moof) {
         msg.report(MessageLevel::warning, "fragmented ISOBMFF (moof), left untouched: " + input.u8string());
+        return false;
+    }
+    if (has_iloc) {
+        msg.report(MessageLevel::warning, "ISOBMFF contains iloc item offsets, skipping: " + input.u8string());
         return false;
     }
     if (moov_idx < 0) {
@@ -639,6 +718,11 @@ bool pack_isobmff_file(const std::filesystem::path& input,
         return false;
     }
 
+    if (container_has_iloc_mem(moov_orig.data(), moov_box.start, moov_box, 0)) {
+        msg.report(MessageLevel::warning, "ISOBMFF contains iloc item offsets, skipping: " + input.u8string());
+        return false;
+    }
+
     std::vector<Box> moov_children;
     if (!parse_boxes_mem(moov_orig.data(), moov_box.start, moov_box.payload_start(), moov_box.end(), moov_children)) {
         msg.report(MessageLevel::warning, "malformed moov box: " + input.u8string());
@@ -653,8 +737,8 @@ bool pack_isobmff_file(const std::filesystem::path& input,
             msg.report(MessageLevel::warning, "damaged track (" + err + "): " + input.u8string());
             return false;
         }
-        if (tr.external_dref || tr.has_saio || tr.encrypted) {
-            msg.report(MessageLevel::warning, "unsupported track feature (external dref/DRM), skipping: " + input.u8string());
+        if (tr.external_dref || tr.has_saio || tr.encrypted || tr.is_hint) {
+            msg.report(MessageLevel::warning, "unsupported track feature (external dref/DRM/hint), skipping: " + input.u8string());
             return false;
         }
         // skip repacking aac tracks with constant sample size or stz2, still preserve them
@@ -1015,9 +1099,13 @@ bool verify_isobmff_equal(const std::filesystem::path& a,
     struct ParsedIso {
         std::ifstream in;
         uint64_t file_size = 0;
+        std::vector<Box> top;
+        Box moov_box;
+        std::vector<uint8_t> moov_buf;
         std::vector<Box> mdats;
         std::vector<TrackInfo> tracks;
         std::vector<ChunkRef> chunks;
+        bool has_iloc = false;
     };
 
     auto load = [&](const std::filesystem::path& p, ParsedIso& out) -> bool {
@@ -1028,31 +1116,96 @@ bool verify_isobmff_equal(const std::filesystem::path& a,
         out.file_size = static_cast<uint64_t>(ep);
         out.in.seekg(0);
 
-        std::vector<Box> top;
         std::string err;
-        if (!parse_boxes_stream(out.in, 0, out.file_size, top, err)) return false;
+        if (!parse_boxes_stream(out.in, 0, out.file_size, out.top, err)) return false;
         int moov_idx = -1;
-        for (std::size_t i = 0; i < top.size(); ++i) {
-            if (top[i].is("moof")) return false;
-            if (top[i].is("moov")) moov_idx = static_cast<int>(i);
-            else if (top[i].is("mdat")) out.mdats.push_back(top[i]);
+        for (std::size_t i = 0; i < out.top.size(); ++i) {
+            if (out.top[i].is("moof")) return false;
+            if (out.top[i].is("moov")) {
+                if (moov_idx >= 0) return false;
+                moov_idx = static_cast<int>(i);
+            } else if (out.top[i].is("mdat")) {
+                out.mdats.push_back(out.top[i]);
+            } else if (out.top[i].is("meta") || out.top[i].is("udta") || out.top[i].is("iloc")) {
+                if (top_box_has_iloc_stream(out.in, out.top[i], 0)) out.has_iloc = true;
+            }
         }
-        if (moov_idx < 0 || top[static_cast<std::size_t>(moov_idx)].total_size > kMaxMoovBytes) return false;
-        const Box& mb = top[static_cast<std::size_t>(moov_idx)];
-        std::vector<uint8_t> moov_buf(static_cast<std::size_t>(mb.total_size));
-        out.in.seekg(static_cast<std::streamoff>(mb.start));
-        out.in.read(reinterpret_cast<char*>(moov_buf.data()), static_cast<std::streamsize>(moov_buf.size()));
+        if (moov_idx < 0 || out.top[static_cast<std::size_t>(moov_idx)].total_size > kMaxMoovBytes) return false;
+        out.moov_box = out.top[static_cast<std::size_t>(moov_idx)];
+        out.moov_buf.resize(static_cast<std::size_t>(out.moov_box.total_size));
+        out.in.seekg(static_cast<std::streamoff>(out.moov_box.start));
+        out.in.read(reinterpret_cast<char*>(out.moov_buf.data()),
+                    static_cast<std::streamsize>(out.moov_buf.size()));
         if (!out.in) return false;
+        if (container_has_iloc_mem(out.moov_buf.data(), out.moov_box.start, out.moov_box, 0)) {
+            out.has_iloc = true;
+        }
         std::vector<Box> mc;
-        if (!parse_boxes_mem(moov_buf.data(), mb.start, mb.payload_start(), mb.end(), mc)) return false;
+        if (!parse_boxes_mem(out.moov_buf.data(), out.moov_box.start,
+                             out.moov_box.payload_start(), out.moov_box.end(), mc)) {
+            return false;
+        }
         for (const auto& c : mc) {
             if (!c.is("trak")) continue;
             TrackInfo tr;
-            if (!parse_track(moov_buf.data(), mb.start, c, tr, err)) return false;
+            if (!parse_track(out.moov_buf.data(), out.moov_box.start, c, tr, err)) return false;
             if (tr.is_aac && (tr.const_sample_size > 0u || tr.has_stz2)) tr.is_aac = false;
             out.tracks.push_back(std::move(tr));
         }
         return build_track_chunks(out.tracks, out.mdats, out.file_size, out.chunks, err);
+    };
+
+    auto normalize_moov = [](const ParsedIso& pi, std::vector<uint8_t>& norm) -> bool {
+        MoovStripPlan plan;
+        std::vector<Box> ancestors = {pi.moov_box};
+        collect_moov_padding(pi.moov_buf.data(), pi.moov_box.start, pi.moov_box,
+                             pi.moov_box.payload_start(), ancestors, plan, 0);
+        std::sort(plan.removed.begin(), plan.removed.end());
+        norm.clear();
+        norm.reserve(pi.moov_buf.size());
+        uint64_t cur = 0;
+        for (const auto& [rstart, rlen] : plan.removed) {
+            if (rstart > cur) {
+                norm.insert(norm.end(),
+                            pi.moov_buf.begin() + static_cast<std::ptrdiff_t>(cur),
+                            pi.moov_buf.begin() + static_cast<std::ptrdiff_t>(rstart));
+            }
+            cur = rstart + rlen;
+        }
+        if (cur < pi.moov_buf.size()) {
+            norm.insert(norm.end(),
+                        pi.moov_buf.begin() + static_cast<std::ptrdiff_t>(cur),
+                        pi.moov_buf.end());
+        }
+        for (const auto& [rel, dec] : plan.dec_by_rel) {
+            const Box& bx = plan.box_by_rel.at(rel);
+            if (!bx.explicit_size) continue;
+            const uint64_t new_pos = plan.shift(rel);
+            const uint64_t new_sz = bx.total_size - dec;
+            if (bx.header_size == 16u) {
+                if (new_pos + 16u > norm.size()) return false;
+                write_be64(norm.data() + new_pos + 8u, new_sz);
+            } else {
+                if (new_pos + 4u > norm.size()) return false;
+                write_be32(norm.data() + new_pos, static_cast<uint32_t>(new_sz));
+            }
+        }
+        // mask stsz (aac tracks only) and stco/co64 entries; everything else must match byte-for-byte
+        for (const auto& tr : pi.tracks) {
+            if (tr.is_aac && tr.const_sample_size == 0u && tr.sample_count > 0u) {
+                const uint64_t off = plan.shift(tr.stsz_entries_rel);
+                const uint64_t len = static_cast<uint64_t>(tr.sample_count) * 4u;
+                if (off + len > norm.size()) return false;
+                std::memset(norm.data() + off, 0, static_cast<std::size_t>(len));
+            }
+            if (!tr.chunk_offsets.empty()) {
+                const uint64_t off = plan.shift(tr.stco_entries_rel);
+                const uint64_t len = static_cast<uint64_t>(tr.chunk_offsets.size()) * (tr.co64 ? 8u : 4u);
+                if (off + len > norm.size()) return false;
+                std::memset(norm.data() + off, 0, static_cast<std::size_t>(len));
+            }
+        }
+        return true;
     };
 
     ParsedIso pa, pb;
@@ -1060,18 +1213,92 @@ bool verify_isobmff_equal(const std::filesystem::path& a,
         msg.report(MessageLevel::error, "verify_equal: failed to parse ISOBMFF files");
         return false;
     }
-    if (pa.tracks.size() != pb.tracks.size()) return false;
 
     std::vector<char> ba(kStreamBufBytes), bb(kStreamBufBytes);
+    // byte-identical valid isobmff files are always equal (including unchanged iloc/hint files)
+    if (pa.file_size == pb.file_size &&
+        stream_compare_range(pa.in, 0, pb.in, 0, pa.file_size, ba, bb)) {
+        return true;
+    }
+
+    // if files differ, iloc absolute offsets are not tracked/updated
+    if (pa.has_iloc || pb.has_iloc) return false;
+
+    if (pa.tracks.size() != pb.tracks.size() || pa.mdats.size() != pb.mdats.size()) return false;
+
+    // compare all non-padding top-level boxes (except moov/mdat checked in detail below)
+    std::vector<std::size_t> top_a, top_b;
+    for (std::size_t i = 0; i < pa.top.size(); ++i) if (!is_padding_box(pa.top[i])) top_a.push_back(i);
+    for (std::size_t i = 0; i < pb.top.size(); ++i) if (!is_padding_box(pb.top[i])) top_b.push_back(i);
+    if (top_a.size() != top_b.size()) return false;
+    for (std::size_t i = 0; i < top_a.size(); ++i) {
+        const Box& bxa = pa.top[top_a[i]];
+        const Box& bxb = pb.top[top_b[i]];
+        if (std::memcmp(bxa.fourcc, bxb.fourcc, 4) != 0) return false;
+        if (bxa.is("moov") || bxa.is("mdat")) continue;
+        if (bxa.payload_size() != bxb.payload_size()) return false;
+        if (!stream_compare_range(pa.in, bxa.payload_start(),
+                                  pb.in, bxb.payload_start(),
+                                  bxa.payload_size(), ba, bb)) {
+            return false;
+        }
+    }
+
+    // compare normalized moov byte-for-byte (catches any metadata, cover art, edit list, or header change)
+    std::vector<uint8_t> norm_a, norm_b;
+    if (!normalize_moov(pa, norm_a) || !normalize_moov(pb, norm_b) || norm_a != norm_b) {
+        return false;
+    }
+
+    // hint tracks reference audio samples by byte offset/length, so any sample size change breaks them
+    bool has_hint = false;
+    for (const auto& tr : pa.tracks) if (tr.is_hint) has_hint = true;
+    for (const auto& tr : pb.tracks) if (tr.is_hint) has_hint = true;
+
+    // compare unreferenced gap bytes inside every mdat (before, between, and after chunks)
+    std::vector<std::vector<std::size_t>> mdat_chunks_a(pa.mdats.size());
+    std::vector<std::vector<std::size_t>> mdat_chunks_b(pb.mdats.size());
+    for (std::size_t i = 0; i < pa.chunks.size(); ++i) mdat_chunks_a[pa.chunks[i].mdat_idx].push_back(i);
+    for (std::size_t i = 0; i < pb.chunks.size(); ++i) mdat_chunks_b[pb.chunks[i].mdat_idx].push_back(i);
+    for (std::size_t mi = 0; mi < pa.mdats.size(); ++mi) {
+        const auto& mca = mdat_chunks_a[mi];
+        const auto& mcb = mdat_chunks_b[mi];
+        if (mca.size() != mcb.size()) return false;
+        uint64_t pos_a = pa.mdats[mi].payload_start();
+        uint64_t pos_b = pb.mdats[mi].payload_start();
+        for (std::size_t k = 0; k < mca.size(); ++k) {
+            const auto& ca = pa.chunks[mca[k]];
+            const auto& cb = pb.chunks[mcb[k]];
+            if (ca.track_idx != cb.track_idx || ca.chunk_idx != cb.chunk_idx) return false;
+            const uint64_t gap_a = ca.orig_offset - pos_a;
+            const uint64_t gap_b = cb.orig_offset - pos_b;
+            if (gap_a != gap_b) return false;
+            if (gap_a > 0u && !stream_compare_range(pa.in, pos_a, pb.in, pos_b, gap_a, ba, bb)) {
+                return false;
+            }
+            pos_a = ca.orig_offset + ca.orig_size;
+            pos_b = cb.orig_offset + cb.orig_size;
+        }
+        const uint64_t tail_a = pa.mdats[mi].end() - pos_a;
+        const uint64_t tail_b = pb.mdats[mi].end() - pos_b;
+        if (tail_a != tail_b) return false;
+        if (tail_a > 0u && !stream_compare_range(pa.in, pos_a, pb.in, pos_b, tail_a, ba, bb)) {
+            return false;
+        }
+    }
+
     std::vector<uint8_t> sa_buf, sb_buf;
 
     for (std::size_t ti = 0; ti < pa.tracks.size(); ++ti) {
         const auto& ta = pa.tracks[ti];
         const auto& tb = pb.tracks[ti];
         if (ta.is_aac != tb.is_aac || ta.sf_idx != tb.sf_idx ||
-            ta.sample_count != tb.sample_count || ta.chunk_offsets.size() != tb.chunk_offsets.size()) {
+            ta.co64 != tb.co64 || ta.sample_count != tb.sample_count ||
+            ta.chunk_offsets.size() != tb.chunk_offsets.size()) {
             return false;
         }
+        if (has_hint && ta.sample_sizes != tb.sample_sizes) return false;
+
         // gather chunks for track ti ordered by chunk_idx
         std::vector<const ChunkRef*> ca(ta.chunk_offsets.size(), nullptr);
         std::vector<const ChunkRef*> cb(tb.chunk_offsets.size(), nullptr);
