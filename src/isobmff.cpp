@@ -671,14 +671,28 @@ bool pack_isobmff_file(const std::filesystem::path& input,
     // plan padding stripping inside moov and at top level
     MoovStripPlan moov_plan;
     uint64_t mp4_pad_bytes = 0;
+    std::vector<uint8_t> strip_top(top.size(), 0);
     if (cfg.strip_mp4_padding) {
         std::vector<Box> ancestors = {moov_box};
         collect_moov_padding(moov_orig.data(), moov_box.start, moov_box, moov_box.payload_start(),
                              ancestors, moov_plan, 0);
         std::sort(moov_plan.removed.begin(), moov_plan.removed.end());
         for (const auto& [_, len] : moov_plan.removed) mp4_pad_bytes += len;
-        for (const auto& b : top) {
-            if (is_padding_box(b)) mp4_pad_bytes += b.total_size;
+        for (std::size_t i = 0; i < top.size(); ++i) {
+            if (is_padding_box(top[i])) strip_top[i] = 1;
+        }
+        // never strip top[0] if doing so would expose an unrecognized leading box type
+        if (!top.empty() && strip_top[0]) {
+            std::size_t first_kept = 0;
+            while (first_kept < top.size() && strip_top[first_kept]) first_kept++;
+            const bool valid_lead = first_kept < top.size() &&
+                (top[first_kept].is("ftyp") || top[first_kept].is("moov") ||
+                 top[first_kept].is("mdat") || top[first_kept].is("wide") ||
+                 top[first_kept].is("free"));
+            if (!valid_lead) strip_top[0] = 0;
+        }
+        for (std::size_t i = 0; i < top.size(); ++i) {
+            if (strip_top[i]) mp4_pad_bytes += top[i].total_size;
         }
     }
 
@@ -845,7 +859,7 @@ bool pack_isobmff_file(const std::filesystem::path& input,
     std::vector<uint64_t> mdat_new_total(mdats.size(), 0);
     uint64_t out_cursor = 0;
     for (std::size_t i = 0; i < top.size(); ++i) {
-        if (cfg.strip_mp4_padding && is_padding_box(top[i])) continue;
+        if (strip_top[i]) continue;
         if (static_cast<int>(i) == moov_idx) {
             out_cursor += moov_new.size();
         } else if (top_to_mdat[i] >= 0) {
@@ -925,7 +939,7 @@ bool pack_isobmff_file(const std::filesystem::path& input,
             return false;
         }
         for (std::size_t i = 0; i < top.size(); ++i) {
-            if (cfg.strip_mp4_padding && is_padding_box(top[i])) continue;
+            if (strip_top[i]) continue;
             if (static_cast<int>(i) == moov_idx) {
                 out.write(reinterpret_cast<const char*>(moov_new.data()),
                           static_cast<std::streamsize>(moov_new.size()));
