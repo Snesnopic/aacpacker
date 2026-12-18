@@ -2,9 +2,21 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <filesystem>
 #include <functional>
+#include <mutex>
+#include <random>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -13,11 +25,18 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <fcntl.h>
+#include <io.h>
+#include <process.h>
 #include <windows.h>
-#elif defined(__APPLE__)
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#if defined(__APPLE__)
 #include <copyfile.h>
 #elif defined(__linux__)
 #include <sys/xattr.h>
+#endif
 #endif
 
 namespace aacpacker::detail {
@@ -28,8 +47,8 @@ Messages::Messages(MessageSink sink, bool verbose)
 void Messages::report(MessageLevel level, std::string text) {
     if (!sink_) {
         if (level == MessageLevel::info && !verbose_) return;
-        std::lock_guard<std::mutex> lock(mutex_);
-        FILE* out = (level == MessageLevel::info) ? stdout : stderr;
+        const std::scoped_lock lock(mutex_);
+        std::FILE* out = (level == MessageLevel::info) ? stdout : stderr;
         const char* prefix = (level == MessageLevel::error) ? "Error: "
                            : (level == MessageLevel::warning) ? "Warning: " : "";
         std::fprintf(out, "%s%s\n", prefix, text.c_str());
@@ -39,7 +58,7 @@ void Messages::report(MessageLevel level, std::string text) {
         sink_(level, text);
         return;
     }
-    std::lock_guard<std::mutex> lock(mutex_);
+    const std::scoped_lock lock(mutex_);
     pending_.emplace_back(level, std::move(text));
 }
 
@@ -47,7 +66,7 @@ void Messages::flush() {
     if (!sink_) return;
     std::vector<std::pair<MessageLevel, std::string>> queued;
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        const std::scoped_lock lock(mutex_);
         queued.swap(pending_);
     }
     for (const auto& [level, text] : queued) {
@@ -79,12 +98,12 @@ void run_parallel(std::size_t count, const Config& cfg,
     auto worker = [&]() {
         try {
             while (true) {
-                std::size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                const std::size_t i = next.fetch_add(1, std::memory_order_relaxed);
                 if (i >= count) break;
                 body(i);
             }
         } catch (...) {
-            std::lock_guard<std::mutex> lock(exc_mu);
+            const std::scoped_lock lock(exc_mu);
             if (!first_exc) first_exc = std::current_exception();
         }
     };
@@ -95,6 +114,8 @@ void run_parallel(std::size_t count, const Config& cfg,
     if (first_exc) std::rethrow_exception(first_exc);
 }
 
+namespace {
+
 std::filesystem::path resolve_replace_target(const std::filesystem::path& target) {
     std::error_code ec;
     if (std::filesystem::is_symlink(target, ec) && !ec) {
@@ -104,18 +125,25 @@ std::filesystem::path resolve_replace_target(const std::filesystem::path& target
     return target;
 }
 
-std::filesystem::path make_temp_path(const std::filesystem::path& target) {
-    static std::atomic<uint64_t> counter{0};
-    const uint64_t seq = counter.fetch_add(1, std::memory_order_relaxed);
-    const std::size_t tid = std::hash<std::thread::id>{}(std::this_thread::get_id());
-    char name[64];
-    std::snprintf(name, sizeof(name), ".aacp-%08lx-%llu.tmp",
-                  static_cast<unsigned long>(tid & 0xFFFFFFFFUL),
-                  static_cast<unsigned long long>(seq));
-    return target.parent_path() / name;
+uint64_t random_u64() {
+    try {
+        std::random_device rd;
+        const uint64_t hi = static_cast<uint64_t>(rd());
+        const uint64_t lo = static_cast<uint64_t>(rd());
+        return (hi << 32u) ^ lo;
+    } catch (...) {
+        const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+        return static_cast<uint64_t>(now) * 6364136223846793005ULL + 1442695040888963407ULL;
+    }
 }
 
-namespace {
+unsigned long current_pid() {
+#ifdef _WIN32
+    return static_cast<unsigned long>(_getpid());
+#else
+    return static_cast<unsigned long>(::getpid());
+#endif
+}
 
 void copy_file_metadata(const std::filesystem::path& src, const std::filesystem::path& dst) {
     std::error_code ec;
@@ -152,8 +180,6 @@ void copy_file_metadata(const std::filesystem::path& src, const std::filesystem:
 #endif
 }
 
-} // namespace
-
 bool atomic_replace_file(const std::filesystem::path& tmp,
                          const std::filesystem::path& target,
                          std::string& err) {
@@ -177,6 +203,113 @@ bool atomic_replace_file(const std::filesystem::path& tmp,
     }
     return true;
 #endif
+}
+
+} // namespace
+
+TempFile::~TempFile() {
+    cleanup();
+}
+
+void TempFile::cleanup() {
+    if (fp_) {
+        std::fclose(fp_);
+        fp_ = nullptr;
+    }
+    if (!tmp_.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(tmp_, ec);
+        tmp_.clear();
+    }
+}
+
+bool TempFile::create(const std::filesystem::path& target, std::string& err) {
+    cleanup();
+    target_ = resolve_replace_target(target);
+    const std::filesystem::path parent = target_.parent_path();
+    const unsigned long pid = current_pid();
+    static std::atomic<uint64_t> counter{0};
+
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        const uint64_t seq = counter.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t rnd = random_u64();
+        char name[80];
+        std::snprintf(name, sizeof(name), ".aacp-%lu-%016llx-%llu.tmp",
+                      pid,
+                      static_cast<unsigned long long>(rnd),
+                      static_cast<unsigned long long>(seq));
+        std::filesystem::path cand = parent / name;
+
+#ifdef _WIN32
+        HANDLE h = CreateFileW(cand.c_str(), GENERIC_WRITE, 0, nullptr,
+                               CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            if (GetLastError() == ERROR_FILE_EXISTS) continue;
+            err = "cannot create temporary file";
+            return false;
+        }
+        const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_WRONLY | _O_BINARY);
+        if (fd < 0) {
+            CloseHandle(h);
+            std::error_code ec;
+            std::filesystem::remove(cand, ec);
+            err = "cannot open temporary file handle";
+            return false;
+        }
+        std::FILE* f = _fdopen(fd, "wb");
+        if (!f) {
+            _close(fd);
+            std::error_code ec;
+            std::filesystem::remove(cand, ec);
+            err = "cannot wrap temporary file stream";
+            return false;
+        }
+#else
+        const int fd = ::open(cand.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            if (errno == EEXIST) continue;
+            err = "cannot create temporary file";
+            return false;
+        }
+        std::FILE* f = ::fdopen(fd, "wb");
+        if (!f) {
+            ::close(fd);
+            std::error_code ec;
+            std::filesystem::remove(cand, ec);
+            err = "cannot wrap temporary file stream";
+            return false;
+        }
+#endif
+        tmp_ = std::move(cand);
+        fp_ = f;
+        return true;
+    }
+
+    err = "cannot allocate unique temporary file";
+    return false;
+}
+
+bool TempFile::write(const void* data, std::size_t len) {
+    if (len == 0) return true;
+    return fp_ != nullptr && std::fwrite(data, 1, len, fp_) == len;
+}
+
+bool TempFile::commit(std::string& err) {
+    if (!fp_ || tmp_.empty()) {
+        err = "temporary file not open";
+        return false;
+    }
+    const bool flush_ok = std::fflush(fp_) == 0;
+    const bool close_ok = std::fclose(fp_) == 0;
+    fp_ = nullptr;
+    if (!flush_ok || !close_ok) {
+        cleanup();
+        err = "write failed";
+        return false;
+    }
+    std::filesystem::path tmp = std::move(tmp_);
+    tmp_.clear();
+    return atomic_replace_file(tmp, target_, err);
 }
 
 } // namespace aacpacker::detail

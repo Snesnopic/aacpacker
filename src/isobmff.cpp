@@ -597,7 +597,7 @@ bool build_track_chunks(const std::vector<TrackInfo>& tracks,
     return true;
 }
 
-bool stream_copy_range(std::ifstream& in, std::ofstream& out,
+bool stream_copy_range(std::ifstream& in, TempFile& out,
                        uint64_t start, uint64_t len, std::vector<char>& buf) {
     in.seekg(static_cast<std::streamoff>(start));
     uint64_t left = len;
@@ -605,8 +605,7 @@ bool stream_copy_range(std::ifstream& in, std::ofstream& out,
         const std::size_t n = static_cast<std::size_t>(std::min<uint64_t>(left, buf.size()));
         in.read(buf.data(), static_cast<std::streamsize>(n));
         if (!in) return false;
-        out.write(buf.data(), static_cast<std::streamsize>(n));
-        if (!out) return false;
+        if (!out.write(buf.data(), n)) return false;
         left -= n;
     }
     return true;
@@ -1016,79 +1015,81 @@ bool pack_isobmff_file(const std::filesystem::path& input,
         return true;
     }
 
-    // stream-write output to temporary file then atomically rename
-    const std::filesystem::path real_output = resolve_replace_target(output);
-    const std::filesystem::path tmp = make_temp_path(real_output);
+    // stream-write output to an exclusively created temporary file then atomically rename
+    TempFile tf;
+    if (!tf.create(output, err)) {
+        msg.report(MessageLevel::error, err + ": " + output.u8string());
+        return false;
+    }
     std::vector<char> sbuf(kStreamBufBytes);
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            msg.report(MessageLevel::error, "cannot open temporary file for writing: " + tmp.u8string());
-            return false;
-        }
-        for (std::size_t i = 0; i < top.size(); ++i) {
-            if (strip_top[i]) continue;
-            if (static_cast<int>(i) == moov_idx) {
-                out.write(reinterpret_cast<const char*>(moov_new.data()),
-                          static_cast<std::streamsize>(moov_new.size()));
-                if (!out) goto write_fail;
-            } else if (top_to_mdat[i] >= 0) {
-                const std::size_t mi = static_cast<std::size_t>(top_to_mdat[i]);
-                const Box& mb = mdats[mi];
-                uint8_t hdr[16]{};
-                if (mb.header_size == 16u) {
-                    write_be32(hdr, 1u);
-                    std::memcpy(hdr + 4, "mdat", 4);
-                    write_be64(hdr + 8, mdat_new_total[mi]);
-                } else {
-                    write_be32(hdr, mb.explicit_size ? static_cast<uint32_t>(mdat_new_total[mi]) : 0u);
-                    std::memcpy(hdr + 4, "mdat", 4);
-                }
-                out.write(reinterpret_cast<const char*>(hdr), static_cast<std::streamsize>(mb.header_size));
-                if (!out) goto write_fail;
-
-                uint64_t in_pos = mb.payload_start();
-                for (std::size_t ci : mdat_chunks[mi]) {
-                    const auto& cr = chunks[ci];
-                    if (cr.orig_offset > in_pos) {
-                        if (!stream_copy_range(in, out, in_pos, cr.orig_offset - in_pos, sbuf)) goto write_fail;
-                    }
-                    if (tracks[cr.track_idx].is_aac) {
-                        const auto& ps = packed_tracks[cr.track_idx].samples;
-                        for (uint32_t k = 0; k < cr.sample_count; ++k) {
-                            const auto& samp = ps[cr.first_sample + k];
-                            if (!samp.empty()) {
-                                out.write(reinterpret_cast<const char*>(samp.data()),
-                                          static_cast<std::streamsize>(samp.size()));
-                                if (!out) goto write_fail;
-                            }
-                        }
-                    } else {
-                        if (!stream_copy_range(in, out, cr.orig_offset, cr.orig_size, sbuf)) goto write_fail;
-                    }
-                    in_pos = cr.orig_offset + cr.orig_size;
-                }
-                if (mb.end() > in_pos) {
-                    if (!stream_copy_range(in, out, in_pos, mb.end() - in_pos, sbuf)) goto write_fail;
-                }
-            } else {
-                if (!stream_copy_range(in, out, top[i].start, top[i].total_size, sbuf)) goto write_fail;
+    static constexpr uint8_t kMdatTag[4] = {'m', 'd', 'a', 't'};
+    for (std::size_t i = 0; i < top.size(); ++i) {
+        if (strip_top[i]) continue;
+        if (static_cast<int>(i) == moov_idx) {
+            if (!tf.write(moov_new.data(), moov_new.size())) {
+                msg.report(MessageLevel::error, "failed writing ISOBMFF output: " + output.u8string());
+                return false;
             }
-        }
-        out.flush();
-        if (!out) {
-        write_fail:
-            out.close();
-            std::error_code ec;
-            std::filesystem::remove(tmp, ec);
-            msg.report(MessageLevel::error, "failed writing ISOBMFF output: " + output.u8string());
-            return false;
+        } else if (top_to_mdat[i] >= 0) {
+            const std::size_t mi = static_cast<std::size_t>(top_to_mdat[i]);
+            const Box& mb = mdats[mi];
+            uint8_t hdr[16]{};
+            if (mb.header_size == 16u) {
+                write_be32(hdr, 1u);
+                std::memcpy(hdr + 4, kMdatTag, 4);
+                write_be64(hdr + 8, mdat_new_total[mi]);
+            } else {
+                write_be32(hdr, mb.explicit_size ? static_cast<uint32_t>(mdat_new_total[mi]) : 0u);
+                std::memcpy(hdr + 4, kMdatTag, 4);
+            }
+            if (!tf.write(hdr, static_cast<std::size_t>(mb.header_size))) {
+                msg.report(MessageLevel::error, "failed writing ISOBMFF output: " + output.u8string());
+                return false;
+            }
+
+            uint64_t in_pos = mb.payload_start();
+            for (std::size_t ci : mdat_chunks[mi]) {
+                const auto& cr = chunks[ci];
+                if (cr.orig_offset > in_pos) {
+                    if (!stream_copy_range(in, tf, in_pos, cr.orig_offset - in_pos, sbuf)) {
+                        msg.report(MessageLevel::error, "failed writing ISOBMFF output: " + output.u8string());
+                        return false;
+                    }
+                }
+                if (tracks[cr.track_idx].is_aac) {
+                    const auto& ps = packed_tracks[cr.track_idx].samples;
+                    for (uint32_t k = 0; k < cr.sample_count; ++k) {
+                        const auto& samp = ps[cr.first_sample + k];
+                        if (!samp.empty() && !tf.write(samp.data(), samp.size())) {
+                            msg.report(MessageLevel::error, "failed writing ISOBMFF output: " + output.u8string());
+                            return false;
+                        }
+                    }
+                } else {
+                    if (!stream_copy_range(in, tf, cr.orig_offset, cr.orig_size, sbuf)) {
+                        msg.report(MessageLevel::error, "failed writing ISOBMFF output: " + output.u8string());
+                        return false;
+                    }
+                }
+                in_pos = cr.orig_offset + cr.orig_size;
+            }
+            if (mb.end() > in_pos) {
+                if (!stream_copy_range(in, tf, in_pos, mb.end() - in_pos, sbuf)) {
+                    msg.report(MessageLevel::error, "failed writing ISOBMFF output: " + output.u8string());
+                    return false;
+                }
+            }
+        } else {
+            if (!stream_copy_range(in, tf, top[i].start, top[i].total_size, sbuf)) {
+                msg.report(MessageLevel::error, "failed writing ISOBMFF output: " + output.u8string());
+                return false;
+            }
         }
     }
 
     // close input before atomic rename (required on windows for in-place)
     in.close();
-    if (!atomic_replace_file(tmp, real_output, err)) {
+    if (!tf.commit(err)) {
         msg.report(MessageLevel::error, err + ": " + output.u8string());
         return false;
     }

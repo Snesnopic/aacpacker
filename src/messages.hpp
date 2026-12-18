@@ -2,6 +2,11 @@
 #define AACPACKER_MESSAGES_HPP
 
 #include "aacpacker.hpp"
+
+#include <cstddef>
+#include <cstdio>
+#include <filesystem>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -30,11 +35,24 @@ private:
 void run_parallel(std::size_t count, const Config& cfg,
                   const std::function<void(std::size_t)>& body);
 
-std::filesystem::path resolve_replace_target(const std::filesystem::path& target);
-std::filesystem::path make_temp_path(const std::filesystem::path& target);
-bool atomic_replace_file(const std::filesystem::path& tmp,
-                         const std::filesystem::path& target,
-                         std::string& err);
+class TempFile {
+public:
+    TempFile() = default;
+    ~TempFile();
+    TempFile(const TempFile&) = delete;
+    TempFile& operator=(const TempFile&) = delete;
+
+    bool create(const std::filesystem::path& target, std::string& err);
+    bool write(const void* data, std::size_t len);
+    bool commit(std::string& err);
+    [[nodiscard]] const std::filesystem::path& path() const { return tmp_; }
+
+private:
+    void cleanup();
+    std::filesystem::path tmp_;
+    std::filesystem::path target_;
+    std::FILE* fp_ = nullptr;
+};
 
 } // namespace aacpacker::detail
 

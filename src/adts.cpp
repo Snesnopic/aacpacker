@@ -153,37 +153,23 @@ bool atomic_write_bytes(const std::filesystem::path& target,
                         const std::vector<std::vector<uint8_t>>& frames,
                         const uint8_t* tail, std::size_t tail_len,
                         std::string& err) {
-    const std::filesystem::path real_target = resolve_replace_target(target);
-    const std::filesystem::path tmp = make_temp_path(real_target);
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            err = "cannot open temporary file for writing";
-            return false;
-        }
-        if (!head.empty()) {
-            out.write(reinterpret_cast<const char*>(head.data()),
-                      static_cast<std::streamsize>(head.size()));
-        }
-        for (const auto& f : frames) {
-            if (!f.empty()) {
-                out.write(reinterpret_cast<const char*>(f.data()),
-                          static_cast<std::streamsize>(f.size()));
-            }
-        }
-        if (tail_len > 0) {
-            out.write(reinterpret_cast<const char*>(tail), static_cast<std::streamsize>(tail_len));
-        }
-        out.flush();
-        if (!out) {
-            out.close();
-            std::error_code ec;
-            std::filesystem::remove(tmp, ec);
+    TempFile tf;
+    if (!tf.create(target, err)) return false;
+    if (!head.empty() && !tf.write(head.data(), head.size())) {
+        err = "write failed";
+        return false;
+    }
+    for (const auto& f : frames) {
+        if (!f.empty() && !tf.write(f.data(), f.size())) {
             err = "write failed";
             return false;
         }
     }
-    return atomic_replace_file(tmp, real_target, err);
+    if (tail_len > 0 && !tf.write(tail, tail_len)) {
+        err = "write failed";
+        return false;
+    }
+    return tf.commit(err);
 }
 
 } // namespace
