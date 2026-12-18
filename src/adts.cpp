@@ -153,7 +153,8 @@ bool atomic_write_bytes(const std::filesystem::path& target,
                         const std::vector<std::vector<uint8_t>>& frames,
                         const uint8_t* tail, std::size_t tail_len,
                         std::string& err) {
-    const std::filesystem::path tmp = make_temp_path(target);
+    const std::filesystem::path real_target = resolve_replace_target(target);
+    const std::filesystem::path tmp = make_temp_path(real_target);
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out) {
@@ -182,7 +183,7 @@ bool atomic_write_bytes(const std::filesystem::path& target,
             return false;
         }
     }
-    return atomic_replace_file(tmp, target, err);
+    return atomic_replace_file(tmp, real_target, err);
 }
 
 } // namespace
@@ -358,7 +359,9 @@ bool pack_adts_file(const std::filesystem::path& input,
 
     if (new_total >= data.size()) {
         st.output_bytes = data.size();
-        if (input != output) {
+        std::error_code eq_ec;
+        const bool same = (input == output) || std::filesystem::equivalent(input, output, eq_ec);
+        if (!same) {
             std::error_code ec;
             std::filesystem::copy_file(input, output, std::filesystem::copy_options::overwrite_existing, ec);
             if (ec) {

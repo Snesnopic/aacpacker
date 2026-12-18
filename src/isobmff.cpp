@@ -892,7 +892,9 @@ bool pack_isobmff_file(const std::filesystem::path& input,
 
     if (total_mdat_saved == 0u && mp4_pad_bytes == 0u) {
         st.output_bytes = file_size;
-        if (input != output) {
+        std::error_code eq_ec;
+        const bool same = (input == output) || std::filesystem::equivalent(input, output, eq_ec);
+        if (!same) {
             std::error_code ec;
             std::filesystem::copy_file(input, output, std::filesystem::copy_options::overwrite_existing, ec);
             if (ec) {
@@ -1003,7 +1005,9 @@ bool pack_isobmff_file(const std::filesystem::path& input,
 
     if (out_cursor >= file_size) {
         st.output_bytes = file_size;
-        if (input != output) {
+        std::error_code eq_ec;
+        const bool same = (input == output) || std::filesystem::equivalent(input, output, eq_ec);
+        if (!same) {
             std::error_code ec;
             std::filesystem::copy_file(input, output, std::filesystem::copy_options::overwrite_existing, ec);
             if (ec) return false;
@@ -1013,7 +1017,8 @@ bool pack_isobmff_file(const std::filesystem::path& input,
     }
 
     // stream-write output to temporary file then atomically rename
-    const std::filesystem::path tmp = make_temp_path(output);
+    const std::filesystem::path real_output = resolve_replace_target(output);
+    const std::filesystem::path tmp = make_temp_path(real_output);
     std::vector<char> sbuf(kStreamBufBytes);
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
@@ -1083,7 +1088,7 @@ bool pack_isobmff_file(const std::filesystem::path& input,
 
     // close input before atomic rename (required on windows for in-place)
     in.close();
-    if (!atomic_replace_file(tmp, output, err)) {
+    if (!atomic_replace_file(tmp, real_output, err)) {
         msg.report(MessageLevel::error, err + ": " + output.u8string());
         return false;
     }
