@@ -643,6 +643,367 @@ void test_corrupt_mp4_boxes_fail_cleanly() {
     fs::remove_all(dir, ec);
 }
 
+void test_pulse_data_and_verifier() {
+    auto build_pulse_sce = [](uint8_t band0_cb, int sf_band0, std::size_t fil_pad_bytes) {
+        BitWriter bw;
+        bw.write(0, 3);    // id_sce
+        bw.write(0, 4);    // tag
+        bw.write(128, 8);  // global_gain
+        bw.write1(0);      // reserved
+        bw.write(0, 2);    // only_long
+        bw.write1(0);      // window_shape
+        bw.write(2, 6);    // max_sfb = 2
+        bw.write1(0);      // predictor_present
+        // section_data: band 0 = band0_cb (len 1), band 1 = cb 1 (len 1)
+        bw.write(band0_cb, 4); bw.write(1, 5);
+        bw.write(1, 4);        bw.write(1, 5);
+        // scale_factor_data
+        int cur_sf = 128;
+        if (band0_cb != 0u) {
+            const int d0 = (sf_band0 - cur_sf) + 60;
+            bw.write(tables::ff_aac_scalefactor_code[d0], static_cast<int>(tables::ff_aac_scalefactor_bits[d0]));
+            cur_sf = sf_band0;
+        }
+        const int d1 = (128 - cur_sf) + 60;
+        bw.write(tables::ff_aac_scalefactor_code[d1], static_cast<int>(tables::ff_aac_scalefactor_bits[d1]));
+        // pulse_data: 1 pulse in swb 0, offset 0, amp 5
+        bw.write1(1);
+        bw.write(0, 2); // num_pulse - 1 = 0
+        bw.write(0, 6); // pulse_start_sfb = 0
+        bw.write(0, 5); // offset = 0 (bin 0, inside band 0)
+        bw.write(5, 4); // amp = 5
+        bw.write1(0);   // tns
+        bw.write1(0);   // gain_control
+        // spectral_data (sf_idx=3, band 0 width=4, band 1 width=4)
+        const int zero_q = 1 * 27 + 1 * 9 + 1 * 3 + 1;
+        const int nz_q = 2 * 27 + 1 * 9 + 1 * 3 + 1;
+        if (band0_cb != 0u) {
+            bw.write(tables::ff_aac_spectral_codes[0][zero_q], static_cast<int>(tables::ff_aac_spectral_bits[0][zero_q]));
+        }
+        bw.write(tables::ff_aac_spectral_codes[0][nz_q], static_cast<int>(tables::ff_aac_spectral_bits[0][nz_q]));
+        if (fil_pad_bytes > 0) {
+            bw.write(6, 3);
+            bw.write(15, 4);
+            bw.write(static_cast<uint32_t>(fil_pad_bytes - 14), 8);
+            bw.write(0x10, 8);
+            for (std::size_t i = 1; i < fil_pad_bytes; ++i) bw.write(0xA5, 8);
+        }
+        bw.write(7, 3);
+        bw.align_byte();
+        return bw.buf;
+    };
+
+    const auto orig = build_pulse_sce(1, 140, 20);
+    const auto zeroed_band0 = build_pulse_sce(0, 140, 0);
+    const auto wrong_sf_band0 = build_pulse_sce(1, 128, 0);
+
+    // verifier must reject dropping a pulse-hit band or changing its scalefactor
+    EXPECT(!verify_frame_equal(orig.data(), orig.size(), zeroed_band0.data(), zeroed_band0.size(), 3));
+    EXPECT(!verify_frame_equal(orig.data(), orig.size(), wrong_sf_band0.data(), wrong_sf_band0.size(), 3));
+
+    // pack_frame strips trailing id_fil padding but leaves the pulse-bearing sce untouched
+    const auto fr = pack_frame(orig.data(), orig.size(), 3, Config{});
+    EXPECT(fr.parsed);
+    EXPECT(fr.shrunk);
+    EXPECT(fr.verified);
+    EXPECT(fr.dp_saved_bits == 0u);
+    EXPECT(fr.gg_saved_bits == 0u);
+    EXPECT(verify_frame_equal(orig.data(), orig.size(), fr.data.data(), fr.data.size(), 3));
+    const auto expected_clean = build_pulse_sce(1, 140, 0);
+    EXPECT(fr.data == expected_clean);
+}
+
+void test_is_ms_mask_present_and_verifier() {
+    auto build_cpe = [](uint8_t ms_mode, bool with_is) {
+        BitWriter bw;
+        bw.write(1, 3);  // id_cpe
+        bw.write(0, 4);  // tag
+        bw.write1(1);    // common_window = 1
+        bw.write1(0);    // reserved
+        bw.write(0, 2);  // only_long
+        bw.write1(0);    // window_shape
+        bw.write(16, 6); // max_sfb = 16 (wide enough that mode 1 -> 2 saves >= 2 bytes)
+        bw.write1(0);    // predictor_present
+        bw.write(ms_mode, 2);
+        if (ms_mode == 1u) {
+            for (int sfb = 0; sfb < 16; ++sfb) bw.write1(1);
+        }
+        const int nz_q = 2 * 27 + 1 * 9 + 1 * 3 + 1;
+        for (int ch = 0; ch < 2; ++ch) {
+            bw.write(140, 8); // global_gain
+            if (ch == 1 && with_is) {
+                // band 0..14: cb=1 (15 bands), band 15: cb=15 (intensity stereo, 1 band)
+                bw.write(1, 4);  bw.write(15, 5);
+                bw.write(15, 4); bw.write(1, 5);
+            } else {
+                bw.write(1, 4);  bw.write(16, 5);
+            }
+            for (int sfb = 0; sfb < 16; ++sfb) {
+                bw.write(tables::ff_aac_scalefactor_code[60], static_cast<int>(tables::ff_aac_scalefactor_bits[60]));
+            }
+            bw.write1(0); // pulse
+            bw.write1(0); // tns
+            bw.write1(0); // gain_control
+            const int spectral_bands = (ch == 1 && with_is) ? 15 : 16;
+            const int total_bins = static_cast<int>(tables::ff_swb_offset_1024[3][spectral_bands]);
+            for (int i = 0; i < total_bins; i += 4) {
+                bw.write(tables::ff_aac_spectral_codes[0][nz_q], static_cast<int>(tables::ff_aac_spectral_bits[0][nz_q]));
+            }
+        }
+        bw.write(7, 3);
+        bw.align_byte();
+        return bw.buf;
+    };
+
+    const auto is_mode1 = build_cpe(1, true);
+    const auto is_mode2 = build_cpe(2, true);
+    // verifier must not treat ms_mask_present 1 and 2 as equal when intensity stereo is present
+    EXPECT(!verify_frame_equal(is_mode1.data(), is_mode1.size(), is_mode2.data(), is_mode2.size(), 3));
+
+    const auto fr_is = pack_frame(is_mode1.data(), is_mode1.size(), 3, Config{});
+    EXPECT(fr_is.parsed);
+    EXPECT(fr_is.ms_saved_bits == 0u);
+    EXPECT(verify_frame_equal(is_mode1.data(), is_mode1.size(), fr_is.data.data(), fr_is.data.size(), 3));
+
+    // without intensity stereo, ms_mask_present 1 -> 2 is still allowed and verified
+    const auto no_is_mode1 = build_cpe(1, false);
+    const auto fr_no_is = pack_frame(no_is_mode1.data(), no_is_mode1.size(), 3, Config{});
+    EXPECT(fr_no_is.parsed);
+    EXPECT(fr_no_is.ms_saved_bits > 0u);
+    EXPECT(fr_no_is.shrunk);
+    EXPECT(verify_frame_equal(no_is_mode1.data(), no_is_mode1.size(), fr_no_is.data.data(), fr_no_is.data.size(), 3));
+}
+
+void test_isobmff_iloc_hint_verifier_and_inplace_metadata() {
+    const fs::path dir = fs::temp_directory_path() / "aacpacker_review_regs";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+
+    auto put_be16 = [](uint8_t* p, uint16_t v) {
+        p[0] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+        p[1] = static_cast<uint8_t>(v & 0xFFu);
+    };
+    auto make_full = [](const char (&tag)[5], uint32_t vf, const std::vector<uint8_t>& body) {
+        std::vector<uint8_t> p(4, 0);
+        write_be32(p.data(), vf);
+        append_vec(p, body);
+        return make_box(tag, p);
+    };
+
+    // helper to build a minimal valid m4a with optional trailing mdat gap, top meta/iloc, moov meta/iloc, or hint track
+    auto build_m4a = [&](bool with_top_iloc, bool with_moov_iloc, bool with_hint,
+                         std::size_t fil_pad, const std::vector<uint8_t>& extra_mdat_tail) {
+        const auto ftyp = make_box("ftyp", {'M','4','A',' ', 0,0,0,0, 'M','4','A',' ','i','s','o','m'});
+        const auto free_top = make_box("free", std::vector<uint8_t>(16, 0));
+        const auto s0 = make_silent_sce_rdb(fil_pad, false);
+        const auto s1 = make_silent_sce_rdb(fil_pad, false);
+
+        std::vector<uint8_t> mdat_p;
+        append_vec(mdat_p, s0);
+        append_vec(mdat_p, s1);
+        const uint64_t hint_rel = mdat_p.size();
+        const std::vector<uint8_t> hint_samp(16, 0x55);
+        if (with_hint) append_vec(mdat_p, hint_samp);
+        const uint64_t tail_rel = mdat_p.size();
+        append_vec(mdat_p, extra_mdat_tail);
+        const auto mdat = make_box("mdat", mdat_p);
+        const uint64_t mdat_data_off = ftyp.size() + free_top.size() + 8u;
+
+        // esds (aac-lc 48khz mono)
+        const std::vector<uint8_t> esds_p = {
+            0,0,0,0, 0x03, 0x19, 0x00,0x01, 0x00,
+            0x04, 0x11, 0x40, 0x15, 0,0,0, 0,0,0,0, 0,0,0,0,
+            0x05, 0x02, 0x11, 0x88, 0x06, 0x01, 0x02
+        };
+        std::vector<uint8_t> mp4a_p(28, 0);
+        put_be16(mp4a_p.data() + 6, 1u);
+        put_be16(mp4a_p.data() + 16, 1u);
+        put_be16(mp4a_p.data() + 18, 16u);
+        write_be32(mp4a_p.data() + 24, 48000u << 16u);
+        append_vec(mp4a_p, make_box("esds", esds_p));
+        std::vector<uint8_t> stsd_p(8, 0);
+        write_be32(stsd_p.data() + 4, 1u);
+        append_vec(stsd_p, make_box("mp4a", mp4a_p));
+
+        std::vector<uint8_t> stsz_p(12 + 8, 0);
+        write_be32(stsz_p.data() + 8, 2u);
+        write_be32(stsz_p.data() + 12, static_cast<uint32_t>(s0.size()));
+        write_be32(stsz_p.data() + 16, static_cast<uint32_t>(s1.size()));
+
+        std::vector<uint8_t> stsc_p(20, 0);
+        write_be32(stsc_p.data() + 4, 1u);
+        write_be32(stsc_p.data() + 8, 1u);
+        write_be32(stsc_p.data() + 12, 2u);
+        write_be32(stsc_p.data() + 16, 1u);
+
+        std::vector<uint8_t> stco_p(12, 0);
+        write_be32(stco_p.data() + 4, 1u);
+        write_be32(stco_p.data() + 8, static_cast<uint32_t>(mdat_data_off));
+
+        std::vector<uint8_t> stbl_p;
+        append_vec(stbl_p, make_box("stsd", stsd_p));
+        append_vec(stbl_p, make_box("stsz", stsz_p));
+        append_vec(stbl_p, make_box("stsc", stsc_p));
+        append_vec(stbl_p, make_box("stco", stco_p));
+
+        std::vector<uint8_t> hdlr_soun(21, 0);
+        std::memcpy(hdlr_soun.data() + 4, "soun", 4);
+        std::vector<uint8_t> mdia_p;
+        append_vec(mdia_p, make_full("hdlr", 0, hdlr_soun));
+        append_vec(mdia_p, make_box("minf", make_box("stbl", stbl_p)));
+        const auto trak_soun = make_box("trak", make_box("mdia", mdia_p));
+
+        std::vector<uint8_t> moov_p;
+        append_vec(moov_p, trak_soun);
+        if (with_hint) {
+            std::vector<uint8_t> h_stsd_p(8, 0);
+            write_be32(h_stsd_p.data() + 4, 1u);
+            append_vec(h_stsd_p, make_box("rtp ", std::vector<uint8_t>(16, 0)));
+            std::vector<uint8_t> h_stsz_p(16, 0);
+            write_be32(h_stsz_p.data() + 8, 1u);
+            write_be32(h_stsz_p.data() + 12, static_cast<uint32_t>(hint_samp.size()));
+            std::vector<uint8_t> h_stsc_p(20, 0);
+            write_be32(h_stsc_p.data() + 4, 1u);
+            write_be32(h_stsc_p.data() + 8, 1u);
+            write_be32(h_stsc_p.data() + 12, 1u);
+            write_be32(h_stsc_p.data() + 16, 1u);
+            std::vector<uint8_t> h_stco_p(12, 0);
+            write_be32(h_stco_p.data() + 4, 1u);
+            write_be32(h_stco_p.data() + 8, static_cast<uint32_t>(mdat_data_off + hint_rel));
+            std::vector<uint8_t> h_stbl_p;
+            append_vec(h_stbl_p, make_box("stsd", h_stsd_p));
+            append_vec(h_stbl_p, make_box("stsz", h_stsz_p));
+            append_vec(h_stbl_p, make_box("stsc", h_stsc_p));
+            append_vec(h_stbl_p, make_box("stco", h_stco_p));
+            std::vector<uint8_t> hdlr_hint(21, 0);
+            std::memcpy(hdlr_hint.data() + 4, "hint", 4);
+            std::vector<uint8_t> h_mdia_p;
+            append_vec(h_mdia_p, make_full("hdlr", 0, hdlr_hint));
+            append_vec(h_mdia_p, make_box("minf", make_box("stbl", h_stbl_p)));
+            append_vec(moov_p, make_box("trak", make_box("mdia", h_mdia_p)));
+        }
+
+        // udta marker box to verify non-track metadata integrity
+        append_vec(moov_p, make_box("udta", make_box("name", {'C','H','I','S','E','L'})));
+
+        auto make_meta_iloc = [&]() {
+            std::vector<uint8_t> iloc_b(18, 0);
+            iloc_b[0] = 0x44;
+            put_be16(iloc_b.data() + 2, 1u);
+            put_be16(iloc_b.data() + 4, 1u);
+            put_be16(iloc_b.data() + 8, 1u);
+            write_be32(iloc_b.data() + 10, static_cast<uint32_t>(mdat_data_off + tail_rel));
+            write_be32(iloc_b.data() + 14, static_cast<uint32_t>(extra_mdat_tail.size()));
+            return make_full("meta", 0, make_full("iloc", 0, iloc_b));
+        };
+        if (with_moov_iloc) append_vec(moov_p, make_meta_iloc());
+
+        std::vector<uint8_t> file;
+        append_vec(file, ftyp);
+        append_vec(file, free_top);
+        append_vec(file, mdat);
+        append_vec(file, make_box("moov", moov_p));
+        if (with_top_iloc) append_vec(file, make_meta_iloc());
+        return file;
+    };
+
+    auto write_vec = [](const fs::path& p, const std::vector<uint8_t>& v) {
+        std::ofstream o(p, std::ios::binary | std::ios::trunc);
+        o.write(reinterpret_cast<const char*>(v.data()), static_cast<std::streamsize>(v.size()));
+    };
+
+    Config silent;
+    silent.on_message = [](MessageLevel, std::string_view) {};
+
+    const std::vector<uint8_t> item_tail = {'I','T','E','M','P','A','Y','L','O','A','D','1','2','3','4','5'};
+
+    // 1. top-level meta/iloc refused, and verifier catches offset shift
+    const fs::path iloc_top_p = dir / "iloc_top.m4a";
+    const fs::path iloc_top_out = dir / "iloc_top_out.m4a";
+    write_vec(iloc_top_p, build_m4a(true, false, false, 24, item_tail));
+    EXPECT(!pack_file(iloc_top_p, iloc_top_out, silent));
+    EXPECT(!fs::exists(iloc_top_out));
+    EXPECT(verify_equal(iloc_top_p, iloc_top_p));
+    const fs::path iloc_shifted_p = dir / "iloc_shifted.m4a";
+    write_vec(iloc_shifted_p, build_m4a(true, false, false, 0, item_tail));
+    EXPECT(!verify_equal(iloc_top_p, iloc_shifted_p));
+
+    // 2. moov-level meta/iloc refused
+    const fs::path iloc_moov_p = dir / "iloc_moov.m4a";
+    const fs::path iloc_moov_out = dir / "iloc_moov_out.m4a";
+    write_vec(iloc_moov_p, build_m4a(false, true, false, 24, item_tail));
+    EXPECT(!pack_file(iloc_moov_p, iloc_moov_out, silent));
+    EXPECT(!fs::exists(iloc_moov_out));
+
+    // 3. rtp hint track refused, and verifier rejects shrunk audio next to hint track
+    const fs::path hint_p = dir / "hint.mp4";
+    const fs::path hint_out = dir / "hint_out.mp4";
+    write_vec(hint_p, build_m4a(false, false, true, 24, {}));
+    EXPECT(!pack_file(hint_p, hint_out, silent));
+    EXPECT(!fs::exists(hint_out));
+    EXPECT(verify_equal(hint_p, hint_p));
+    const fs::path hint_shrunk_p = dir / "hint_shrunk.mp4";
+    write_vec(hint_shrunk_p, build_m4a(false, false, true, 0, {}));
+    EXPECT(!verify_equal(hint_p, hint_shrunk_p));
+
+    // 4. strict verifier catches mutations in unreferenced mdat gap bytes and non-track moov boxes
+    const fs::path strict_in = dir / "strict_in.m4a";
+    const fs::path strict_out = dir / "strict_out.m4a";
+    write_vec(strict_in, build_m4a(false, false, false, 24, item_tail));
+    EXPECT(pack_file(strict_in, strict_out, silent));
+    EXPECT(verify_equal(strict_in, strict_out));
+
+    std::vector<uint8_t> out_bytes;
+    {
+        std::ifstream f(strict_out, std::ios::binary | std::ios::ate);
+        out_bytes.resize(static_cast<std::size_t>(f.tellg()));
+        f.seekg(0);
+        f.read(reinterpret_cast<char*>(out_bytes.data()), static_cast<std::streamsize>(out_bytes.size()));
+    }
+    auto find_seq = [](const std::vector<uint8_t>& hay, const char* needle) -> std::size_t {
+        const std::size_t n = std::strlen(needle);
+        for (std::size_t i = 0; i + n <= hay.size(); ++i) {
+            if (std::memcmp(hay.data() + i, needle, n) == 0) return i;
+        }
+        return hay.size();
+    };
+    const std::size_t gap_pos = find_seq(out_bytes, "ITEMPAYLOAD");
+    EXPECT(gap_pos < out_bytes.size());
+    auto mut_gap = out_bytes;
+    mut_gap[gap_pos] ^= 0x01u;
+    const fs::path mut_gap_p = dir / "mut_gap.m4a";
+    write_vec(mut_gap_p, mut_gap);
+    EXPECT(!verify_equal(strict_in, mut_gap_p));
+
+    const std::size_t udta_pos = find_seq(out_bytes, "CHISEL");
+    EXPECT(udta_pos < out_bytes.size());
+    auto mut_udta = out_bytes;
+    mut_udta[udta_pos] ^= 0x01u;
+    const fs::path mut_udta_p = dir / "mut_udta.m4a";
+    write_vec(mut_udta_p, mut_udta);
+    EXPECT(!verify_equal(strict_in, mut_udta_p));
+
+#ifndef _WIN32
+    // 5. in-place repack preserves symlink and 0600 permissions
+    const fs::path sym_target = dir / "sym_target.aac";
+    const fs::path sym_link = dir / "sym_link.aac";
+    const auto adts_f = wrap_adts_frame(make_silent_sce_rdb(24), 3, 1);
+    write_vec(sym_target, adts_f);
+    const fs::perms p600 = fs::perms::owner_read | fs::perms::owner_write;
+    fs::permissions(sym_target, p600, fs::perm_options::replace, ec);
+    EXPECT(!ec);
+    fs::create_symlink(sym_target, sym_link, ec);
+    EXPECT(!ec);
+    const uint64_t before_sz = fs::file_size(sym_target);
+    EXPECT(pack_file(sym_link, sym_link, silent));
+    EXPECT(fs::is_symlink(sym_link));
+    EXPECT(fs::file_size(sym_target) < before_sz);
+    EXPECT((fs::status(sym_target).permissions() & fs::perms::mask) == p600);
+#endif
+
+    fs::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -654,6 +1015,9 @@ int main() {
     test_isobmff_co64_largesize_and_inplace();
     test_adts_id3_parallel_for_and_on_message();
     test_corrupt_mp4_boxes_fail_cleanly();
+    test_pulse_data_and_verifier();
+    test_is_ms_mask_present_and_verifier();
+    test_isobmff_iloc_hint_verifier_and_inplace_metadata();
     if (g_failures == 0) {
         std::printf("All aacpacker unit tests passed.\n");
         return EXIT_SUCCESS;
