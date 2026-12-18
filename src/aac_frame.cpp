@@ -504,8 +504,45 @@ bool parse_ics(BitReader& br, Ics& ics, bool common_window, int sf_idx) {
     return !br.error;
 }
 
-bool parse_raw_data_block(BitReader& br, std::vector<Element>& elems, int sf_idx) {
+struct AdtsCrc16 {
+    uint16_t crc = 0xFFFFu;
+
+    void feed_bit(uint32_t bit) {
+        const uint16_t top = static_cast<uint16_t>((crc >> 15u) & 1u);
+        crc = static_cast<uint16_t>(crc << 1u);
+        if ((top ^ static_cast<uint16_t>(bit & 1u)) != 0u) crc ^= 0x8005u;
+    }
+
+    void feed_bytes(const uint8_t* data, std::size_t n) {
+        for (std::size_t i = 0; i < n; ++i) {
+            const uint8_t b = data[i];
+            for (int k = 7; k >= 0; --k) feed_bit(static_cast<uint32_t>(b >> static_cast<unsigned>(k)));
+        }
+    }
+
+    void feed_region(const uint8_t* data, std::size_t start_bit, std::size_t end_bit, std::size_t max_bits) {
+        const std::size_t len = (end_bit > start_bit) ? (end_bit - start_bit) : 0u;
+        const std::size_t take = (max_bits == 0u) ? len : std::min(len, max_bits);
+        for (std::size_t i = 0; i < take; ++i) {
+            const std::size_t p = start_bit + i;
+            feed_bit(static_cast<uint32_t>((data[p >> 3u] >> (7u - (p & 7u))) & 1u));
+        }
+        if (max_bits > 0u && take < max_bits) {
+            for (std::size_t i = take; i < max_bits; ++i) feed_bit(0u);
+        }
+    }
+};
+
+struct CrcRegion {
+    std::size_t start_bit = 0;
+    std::size_t end_bit = 0;
+    std::size_t max_bits = 0; // 0 = full region
+};
+
+bool parse_raw_data_block(BitReader& br, std::vector<Element>& elems, int sf_idx,
+                          std::vector<CrcRegion>* crc_regions = nullptr) {
     elems.clear();
+    if (crc_regions) crc_regions->clear();
     while (true) {
         const uint32_t id = br.read(3);
         if (br.error) return false;
@@ -514,11 +551,14 @@ bool parse_raw_data_block(BitReader& br, std::vector<Element>& elems, int sf_idx
 
         Element el;
         if (id == 0u || id == 3u) {
+            const std::size_t reg1_start = br.pos;
             el.kind = (id == 0u) ? Element::SCE : Element::LFE;
             el.tag = static_cast<uint8_t>(br.read(4));
             if (br.error || !parse_ics(br, el.ch[0], false, sf_idx)) return false;
+            if (crc_regions) crc_regions->push_back({reg1_start, br.pos, 192u});
             elems.push_back(std::move(el));
         } else if (id == 1u) {
+            const std::size_t reg1_start = br.pos;
             el.kind = Element::CPE;
             el.tag = static_cast<uint8_t>(br.read(4));
             el.common_window = br.read1() != 0;
@@ -537,9 +577,17 @@ bool parse_raw_data_block(BitReader& br, std::vector<Element>& elems, int sf_idx
             }
             if (br.error) return false;
             if (!parse_ics(br, el.ch[0], el.common_window, sf_idx)) return false;
+            const std::size_t reg2_start = br.pos;
             if (!parse_ics(br, el.ch[1], el.common_window, sf_idx)) return false;
+            const std::size_t reg_end = br.pos;
+            if (crc_regions) {
+                // iso/iec 13818-7: region 1 (192 bits from tag) ends before region 2 (128 bits from ics[1])
+                crc_regions->push_back({reg1_start, reg_end, 192u});
+                crc_regions->push_back({reg2_start, reg_end, 128u});
+            }
             elems.push_back(std::move(el));
         } else if (id == 4u) {
+            const std::size_t reg_start = br.pos;
             el.kind = Element::DSE;
             el.tag = static_cast<uint8_t>(br.read(4));
             el.dse_byte_align = br.read1() != 0;
@@ -555,6 +603,7 @@ bool parse_raw_data_block(BitReader& br, std::vector<Element>& elems, int sf_idx
                 el.dse_bytes[static_cast<std::size_t>(i)] = static_cast<uint8_t>(br.read(8));
             }
             if (br.error) return false;
+            if (crc_regions) crc_regions->push_back({reg_start, br.pos, 0u});
             elems.push_back(std::move(el));
         } else if (id == 6u) {
             el.kind = Element::FIL;
@@ -1721,6 +1770,23 @@ bool roundtrip_raw_data_block(const uint8_t* data, std::size_t size, int sf_idx,
     bw.buf.reserve(size);
     serialize_raw_data_block(bw, br, elems, false, true);
     out = std::move(bw.buf);
+    return true;
+}
+
+bool compute_adts_crc16(const uint8_t* adts_hdr7, const uint8_t* rdb,
+                        std::size_t rdb_size, int sf_idx, uint16_t& out_crc) {
+    if (!adts_hdr7 || !rdb || rdb_size == 0 || sf_idx < 0 || sf_idx > 12) return false;
+    BitReader br(rdb, rdb_size);
+    std::vector<Element> elems;
+    std::vector<CrcRegion> regions;
+    if (!parse_raw_data_block(br, elems, sf_idx, &regions)) return false;
+
+    AdtsCrc16 c;
+    c.feed_bytes(adts_hdr7, 7);
+    for (const auto& r : regions) {
+        c.feed_region(rdb, r.start_bit, r.end_bit, r.max_bits);
+    }
+    out_crc = c.crc;
     return true;
 }
 

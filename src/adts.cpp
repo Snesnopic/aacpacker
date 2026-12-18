@@ -1,4 +1,5 @@
 #include "adts.hpp"
+#include "aac_frame.hpp"
 #include "bitstream.hpp"
 
 #include <algorithm>
@@ -274,8 +275,7 @@ bool pack_adts_file(const std::filesystem::path& input,
             const uint8_t* fptr = data.data() + f.offset;
             bs.frames_total++;
 
-            const bool can_touch_crc = f.protection_absent || !cfg.keep_crc;
-            if (f.profile != 1 || f.num_rdb != 0 || !can_touch_crc) {
+            if (f.profile != 1 || f.num_rdb != 0) {
                 bs.frames_skipped++;
                 out_frames[i].assign(fptr, fptr + f.frame_len);
                 continue;
@@ -283,6 +283,20 @@ bool pack_adts_file(const std::filesystem::path& input,
 
             const uint8_t* payload = fptr + f.hdr_len;
             const std::size_t payload_len = f.frame_len - f.hdr_len;
+            const bool keep_frame_crc = !f.protection_absent && cfg.keep_crc;
+
+            // only rewrite a crc-protected frame when its original crc matches iso/iec 13818-7
+            if (keep_frame_crc) {
+                uint16_t orig_crc = 0;
+                const uint16_t stored_crc = read_be16(fptr + 7);
+                if (!compute_adts_crc16(fptr, payload, payload_len, f.sf_idx, orig_crc) ||
+                    orig_crc != stored_crc) {
+                    bs.frames_skipped++;
+                    out_frames[i].assign(fptr, fptr + f.frame_len);
+                    continue;
+                }
+            }
+
             FrameResult fr = pack_frame(payload, payload_len, f.sf_idx, cfg);
             if (!fr.parsed) {
                 bs.frames_skipped++;
@@ -302,17 +316,27 @@ bool pack_adts_file(const std::filesystem::path& input,
             bs.sbr_fil_preserved += fr.sbr_fil_preserved;
 
             const bool strip_crc = !f.protection_absent && !cfg.keep_crc;
-            const std::size_t new_hdr_len = 7u;
+            const std::size_t new_hdr_len = keep_frame_crc ? 9u : 7u;
             const std::size_t new_len = new_hdr_len + fr.data.size();
             if (new_len >= f.frame_len || new_len > 8191u) {
                 out_frames[i].assign(fptr, fptr + f.frame_len);
                 continue;
             }
 
+            std::vector<uint8_t> cand(new_len);
+            build_adts_header(cand.data(), fptr, new_len, strip_crc);
+            if (keep_frame_crc) {
+                uint16_t new_crc = 0;
+                if (!compute_adts_crc16(cand.data(), fr.data.data(), fr.data.size(), f.sf_idx, new_crc)) {
+                    out_frames[i].assign(fptr, fptr + f.frame_len);
+                    continue;
+                }
+                cand[7] = static_cast<uint8_t>((new_crc >> 8u) & 0xFFu);
+                cand[8] = static_cast<uint8_t>(new_crc & 0xFFu);
+            }
+            std::memcpy(cand.data() + new_hdr_len, fr.data.data(), fr.data.size());
             bs.frames_shrunk++;
-            out_frames[i].resize(new_len);
-            build_adts_header(out_frames[i].data(), fptr, new_len, strip_crc);
-            std::memcpy(out_frames[i].data() + new_hdr_len, fr.data.data(), fr.data.size());
+            out_frames[i] = std::move(cand);
         }
     });
 
@@ -405,6 +429,16 @@ bool verify_adts_equal(const std::filesystem::path& a,
             if (sa != sb || (sa > 0 && std::memcmp(pa, pb, sa) != 0)) return false;
         } else {
             if (!verify_frame_equal(pa, sa, pb, sb, fa.sf_idx)) return false;
+            if (!fb.protection_absent &&
+                (fa.frame_len != fb.frame_len ||
+                 std::memcmp(da.data() + fa.offset, db.data() + fb.offset, fa.frame_len) != 0)) {
+                uint16_t calc_crc = 0;
+                const uint8_t* fb_ptr = db.data() + fb.offset;
+                if (!compute_adts_crc16(fb_ptr, pb, sb, fb.sf_idx, calc_crc) ||
+                    calc_crc != read_be16(fb_ptr + 7)) {
+                    return false;
+                }
+            }
         }
     }
     return true;
