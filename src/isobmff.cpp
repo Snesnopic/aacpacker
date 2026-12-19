@@ -572,6 +572,9 @@ bool build_track_chunks(const std::vector<TrackInfo>& tracks,
                     const std::size_t mi = static_cast<std::size_t>((it - mdats.begin()) - 1);
                     if (off >= mdats[mi].payload_start() && off + bytes <= mdats[mi].end()) {
                         mdat_idx = mi;
+                    } else if (mi > 0u && off >= mdats[mi - 1u].payload_start() &&
+                               off + bytes <= mdats[mi - 1u].end()) {
+                        mdat_idx = mi - 1u;
                     }
                 }
             }
