@@ -13,6 +13,7 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -1024,8 +1025,47 @@ void test_isobmff_iloc_hint_verifier_and_inplace_metadata() {
     write_vec(mut_udta_p, mut_udta);
     EXPECT(!verify_equal(strict_in, mut_udta_p));
 
+    // 5. empty 0-byte chunk at exact boundary between two adjacent mdat boxes
+    {
+        const auto ftyp = make_box("ftyp", {'i','s','o','m', 0,0,0,0, 'i','s','o','m'});
+        const uint32_t m1_data = static_cast<uint32_t>(ftyp.size() + 8u);
+        std::vector<uint8_t> stsz_p(12 + 12, 0);
+        write_be32(stsz_p.data() + 8, 3u);
+        write_be32(stsz_p.data() + 12, 100u);
+        write_be32(stsz_p.data() + 16, 0u);
+        write_be32(stsz_p.data() + 20, 100u);
+        std::vector<uint8_t> stsc_p(20, 0);
+        write_be32(stsc_p.data() + 4, 1u);
+        write_be32(stsc_p.data() + 8, 1u);
+        write_be32(stsc_p.data() + 12, 1u);
+        write_be32(stsc_p.data() + 16, 1u);
+        std::vector<uint8_t> stco_p(8 + 12, 0);
+        write_be32(stco_p.data() + 4, 3u);
+        write_be32(stco_p.data() + 8, m1_data);
+        write_be32(stco_p.data() + 12, m1_data + 100u); // exact end of mdat1 / start of mdat2
+        write_be32(stco_p.data() + 16, m1_data + 108u);
+        std::vector<uint8_t> stbl_p;
+        append_vec(stbl_p, make_box("stsz", stsz_p));
+        append_vec(stbl_p, make_box("stsc", stsc_p));
+        append_vec(stbl_p, make_box("stco", stco_p));
+        std::vector<uint8_t> moov_p;
+        append_vec(moov_p, make_box("trak", make_box("mdia", make_box("minf", make_box("stbl", stbl_p)))));
+        append_vec(moov_p, make_box("free", std::vector<uint8_t>(64, 0)));
+        std::vector<uint8_t> mp4;
+        append_vec(mp4, ftyp);
+        append_vec(mp4, make_box("mdat", std::vector<uint8_t>(100, 'x')));
+        append_vec(mp4, make_box("mdat", std::vector<uint8_t>(100, 'y')));
+        append_vec(mp4, make_box("moov", moov_p));
+        const fs::path ec_in = dir / "empty_chunk_in.mp4";
+        const fs::path ec_out = dir / "empty_chunk_out.mp4";
+        write_vec(ec_in, mp4);
+        EXPECT(pack_file(ec_in, ec_out, silent));
+        EXPECT(fs::file_size(ec_out) < fs::file_size(ec_in));
+        EXPECT(verify_equal(ec_in, ec_out));
+    }
+
 #ifndef _WIN32
-    // 5. in-place repack preserves symlink and 0600 permissions
+    // 6. in-place repack preserves symlink and 0600 permissions; new output respects umask
     const fs::path sym_target = dir / "sym_target.aac";
     const fs::path sym_link = dir / "sym_link.aac";
     const auto adts_f = wrap_adts_frame(make_silent_sce_rdb(24), 3, 1);
@@ -1040,6 +1080,16 @@ void test_isobmff_iloc_hint_verifier_and_inplace_metadata() {
     EXPECT(fs::is_symlink(sym_link));
     EXPECT(fs::file_size(sym_target) < before_sz);
     EXPECT((fs::status(sym_target).permissions() & fs::perms::mask) == p600);
+
+    const fs::path new_in = dir / "umask_in.aac";
+    const fs::path new_out = dir / "umask_new_out.aac";
+    fs::remove(new_out, ec);
+    write_vec(new_in, adts_f);
+    const mode_t cur_umask = ::umask(022);
+    ::umask(cur_umask);
+    const fs::perms expected_new = static_cast<fs::perms>(0666u & ~static_cast<unsigned>(cur_umask));
+    EXPECT(pack_file(new_in, new_out, silent));
+    EXPECT((fs::status(new_out).permissions() & fs::perms::mask) == expected_new);
 #endif
 
     fs::remove_all(dir, ec);
