@@ -31,6 +31,7 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <copyfile.h>
@@ -229,6 +230,11 @@ bool TempFile::create(const std::filesystem::path& target, std::string& err) {
     const std::filesystem::path parent = target_.parent_path();
     const unsigned long pid = current_pid();
     static std::atomic<uint64_t> counter{0};
+#ifndef _WIN32
+    // keep existing overwrites private (0600) until metadata is copied; let umask govern new files
+    std::error_code ex_ec;
+    const mode_t create_mode = std::filesystem::exists(target_, ex_ec) ? 0600 : 0666;
+#endif
 
     for (int attempt = 0; attempt < 64; ++attempt) {
         const uint64_t seq = counter.fetch_add(1, std::memory_order_relaxed);
@@ -265,7 +271,7 @@ bool TempFile::create(const std::filesystem::path& target, std::string& err) {
             return false;
         }
 #else
-        const int fd = ::open(cand.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        const int fd = ::open(cand.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, create_mode);
         if (fd < 0) {
             if (errno == EEXIST) continue;
             err = "cannot create temporary file";
