@@ -1180,6 +1180,263 @@ void test_parallel_processes_same_folder() {
     fs::remove_all(dir, ec);
 }
 
+void test_isobmff_safety_and_c2pa_guards() {
+    const fs::path dir = fs::temp_directory_path() / "aacpacker_safety_guards";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+
+    auto write_vec = [](const fs::path& p, const std::vector<uint8_t>& v) {
+        std::ofstream o(p, std::ios::binary | std::ios::trunc);
+        o.write(reinterpret_cast<const char*>(v.data()), static_cast<std::streamsize>(v.size()));
+    };
+    auto read_vec = [](const fs::path& p) {
+        std::ifstream i(p, std::ios::binary | std::ios::ate);
+        std::vector<uint8_t> out(static_cast<std::size_t>(i.tellg()));
+        i.seekg(0);
+        if (!out.empty()) {
+            i.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size()));
+        }
+        return out;
+    };
+    auto put_be16 = [](uint8_t* p, uint16_t v) {
+        p[0] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+        p[1] = static_cast<uint8_t>(v & 0xFFu);
+    };
+    auto make_full = [](const char (&tag)[5], uint32_t vf, const std::vector<uint8_t>& body) {
+        std::vector<uint8_t> p(4, 0);
+        write_be32(p.data(), vf);
+        append_vec(p, body);
+        return make_box(tag, p);
+    };
+
+    struct LayoutOpts {
+        std::size_t fil_pad = 24;
+        std::vector<uint8_t> pre_mdat_extra;
+        std::vector<uint8_t> post_moov_extra;
+        std::vector<uint8_t> moov_extra;
+        bool add_stray_stco_track = false;
+    };
+
+    auto build_case = [&](const LayoutOpts& opt) {
+        const auto ftyp = make_box("ftyp", {'M','4','A',' ', 0,0,0,0, 'M','4','A',' ','i','s','o','m'});
+        const auto zero_free = make_box("free", std::vector<uint8_t>(16, 0));
+        const auto s0 = make_silent_sce_rdb(opt.fil_pad, false);
+        const auto s1 = make_silent_sce_rdb(opt.fil_pad, false);
+        std::vector<uint8_t> mdat_p;
+        append_vec(mdat_p, s0);
+        append_vec(mdat_p, s1);
+        const auto mdat = make_box("mdat", mdat_p);
+        const uint64_t mdat_data_off = ftyp.size() + zero_free.size() + opt.pre_mdat_extra.size() + 8u;
+
+        const std::vector<uint8_t> esds_p = {
+            0,0,0,0, 0x03, 0x19, 0x00,0x01, 0x00,
+            0x04, 0x11, 0x40, 0x15, 0,0,0, 0,0,0,0, 0,0,0,0,
+            0x05, 0x02, 0x11, 0x88, 0x06, 0x01, 0x02
+        };
+        std::vector<uint8_t> mp4a_p(28, 0);
+        put_be16(mp4a_p.data() + 6, 1u);
+        put_be16(mp4a_p.data() + 16, 1u);
+        put_be16(mp4a_p.data() + 18, 16u);
+        write_be32(mp4a_p.data() + 24, 48000u << 16u);
+        append_vec(mp4a_p, make_box("esds", esds_p));
+        std::vector<uint8_t> stsd_p(8, 0);
+        write_be32(stsd_p.data() + 4, 1u);
+        append_vec(stsd_p, make_box("mp4a", mp4a_p));
+
+        std::vector<uint8_t> stsz_p(20, 0);
+        write_be32(stsz_p.data() + 8, 2u);
+        write_be32(stsz_p.data() + 12, static_cast<uint32_t>(s0.size()));
+        write_be32(stsz_p.data() + 16, static_cast<uint32_t>(s1.size()));
+
+        std::vector<uint8_t> stsc_p(20, 0);
+        write_be32(stsc_p.data() + 4, 1u);
+        write_be32(stsc_p.data() + 8, 1u);
+        write_be32(stsc_p.data() + 12, 2u);
+        write_be32(stsc_p.data() + 16, 1u);
+
+        std::vector<uint8_t> stco_p(12, 0);
+        write_be32(stco_p.data() + 4, 1u);
+        write_be32(stco_p.data() + 8, static_cast<uint32_t>(mdat_data_off));
+
+        std::vector<uint8_t> stbl_p;
+        append_vec(stbl_p, make_box("stsd", stsd_p));
+        append_vec(stbl_p, make_box("stsz", stsz_p));
+        append_vec(stbl_p, make_box("stsc", stsc_p));
+        append_vec(stbl_p, make_box("stco", stco_p));
+
+        std::vector<uint8_t> moov_p;
+        append_vec(moov_p, make_box("trak", make_box("mdia", make_box("minf", make_box("stbl", stbl_p)))));
+        if (opt.add_stray_stco_track) {
+            // damaged stbl (size 8) leaves stco directly under minf
+            std::vector<uint8_t> stray_minf;
+            append_vec(stray_minf, make_box("stbl", {}));
+            append_vec(stray_minf, make_box("stco", stco_p));
+            append_vec(moov_p, make_box("trak", make_box("mdia", make_box("minf", stray_minf))));
+        }
+        append_vec(moov_p, opt.moov_extra);
+
+        std::vector<uint8_t> file;
+        append_vec(file, ftyp);
+        append_vec(file, zero_free);
+        append_vec(file, opt.pre_mdat_extra);
+        append_vec(file, mdat);
+        append_vec(file, make_box("moov", moov_p));
+        append_vec(file, opt.post_moov_extra);
+        return file;
+    };
+
+    Config silent;
+    silent.on_message = [](MessageLevel, std::string_view) {};
+
+    // 1. non-zero free/skip boxes preserved; zero-only free boxes stripped; verifier catches loss
+    {
+        const std::vector<uint8_t> cam_free_payload = {'$','G','P','R','M','C',',','1','2','0','0','0','0'};
+        const std::vector<uint8_t> cam_skip_payload = {'C','N','C','V','C','a','n','o','n'};
+        const std::vector<uint8_t> moov_free_payload = {'N','O','N','Z','E','R','O','M','O','O','V'};
+        std::vector<uint8_t> pre;
+        append_vec(pre, make_box("free", cam_free_payload));
+        append_vec(pre, make_box("skip", cam_skip_payload));
+        std::vector<uint8_t> udta_p;
+        append_vec(udta_p, make_box("free", std::vector<uint8_t>(32, 0)));
+        append_vec(udta_p, make_box("free", moov_free_payload));
+
+        LayoutOpts opt;
+        opt.pre_mdat_extra = pre;
+        opt.moov_extra = make_box("udta", udta_p);
+
+        const fs::path in_p = dir / "nonzero_pad_in.mp4";
+        const fs::path out_p = dir / "nonzero_pad_out.mp4";
+        write_vec(in_p, build_case(opt));
+
+        Stats st;
+        EXPECT(pack_file(in_p, out_p, silent, &st));
+        // only the two zero-only free boxes (24 B top + 40 B nested) may be stripped
+        EXPECT(st.mp4_padding_saved_bytes == 64u);
+        EXPECT(st.frames_shrunk == 2u);
+        EXPECT(verify_equal(in_p, out_p));
+
+        const auto out_bytes = read_vec(out_p);
+        auto contains = [&](const std::vector<uint8_t>& sub) {
+            for (std::size_t i = 0; i + sub.size() <= out_bytes.size(); ++i) {
+                if (std::memcmp(out_bytes.data() + i, sub.data(), sub.size()) == 0) return true;
+            }
+            return false;
+        };
+        EXPECT(contains(cam_free_payload));
+        EXPECT(contains(cam_skip_payload));
+        EXPECT(contains(moov_free_payload));
+
+        // verifier must reject an output that dropped non-zero free/skip boxes
+        LayoutOpts dropped_opt = opt;
+        dropped_opt.fil_pad = 0;
+        dropped_opt.pre_mdat_extra.clear();
+        const fs::path dropped_p = dir / "nonzero_pad_dropped.mp4";
+        write_vec(dropped_p, build_case(dropped_opt));
+        EXPECT(!verify_equal(in_p, dropped_p));
+    }
+
+    // 2. stray stco outside stbl refused, and verifier rejects modified file
+    {
+        LayoutOpts opt;
+        opt.add_stray_stco_track = true;
+        const fs::path in_p = dir / "stray_stco.mov";
+        const fs::path out_p = dir / "stray_stco_out.mov";
+        const fs::path bad_p = dir / "stray_stco_bad.mov";
+        write_vec(in_p, build_case(opt));
+        EXPECT(!pack_file(in_p, out_p, silent));
+        EXPECT(!fs::exists(out_p));
+        EXPECT(verify_equal(in_p, in_p));
+        opt.fil_pad = 0;
+        write_vec(bad_p, build_case(opt));
+        EXPECT(!verify_equal(in_p, bad_p));
+    }
+
+    // 3. novatek gps index inside moov refused, and verifier rejects modified file
+    {
+        LayoutOpts opt;
+        opt.moov_extra = make_box("gps ", std::vector<uint8_t>(16, 0x01));
+        const fs::path in_p = dir / "novatek_gps.mp4";
+        const fs::path out_p = dir / "novatek_gps_out.mp4";
+        const fs::path bad_p = dir / "novatek_gps_bad.mp4";
+        write_vec(in_p, build_case(opt));
+        EXPECT(!pack_file(in_p, out_p, silent));
+        EXPECT(!fs::exists(out_p));
+        EXPECT(verify_equal(in_p, in_p));
+        opt.fil_pad = 0;
+        write_vec(bad_p, build_case(opt));
+        EXPECT(!verify_equal(in_p, bad_p));
+    }
+
+    // 4. iloc nested inside meco/meta refused, and verifier rejects modified file
+    {
+        LayoutOpts opt;
+        opt.post_moov_extra = make_box("meco", make_full("meta", 0, make_full("iloc", 0, std::vector<uint8_t>(18, 0))));
+        const fs::path in_p = dir / "meco_iloc.m4a";
+        const fs::path out_p = dir / "meco_iloc_out.m4a";
+        const fs::path bad_p = dir / "meco_iloc_bad.m4a";
+        write_vec(in_p, build_case(opt));
+        EXPECT(!pack_file(in_p, out_p, silent));
+        EXPECT(!fs::exists(out_p));
+        EXPECT(verify_equal(in_p, in_p));
+        opt.fil_pad = 0;
+        write_vec(bad_p, build_case(opt));
+        EXPECT(!verify_equal(in_p, bad_p));
+    }
+
+    // 5. c2pa uuid manifest in isobmff refused, and verifier rejects modified file
+    {
+        const std::vector<uint8_t> c2pa_payload = {
+            0xD8u, 0xFEu, 0xC3u, 0xD6u, 0x1Bu, 0x0Eu, 0x48u, 0x3Cu,
+            0x92u, 0x97u, 0x58u, 0x28u, 0x87u, 0x7Eu, 0xC4u, 0x81u,
+            'j', 'u', 'm', 'b', 0, 0, 0, 0
+        };
+        LayoutOpts opt;
+        opt.pre_mdat_extra = make_box("uuid", c2pa_payload);
+        const fs::path in_p = dir / "c2pa.mp4";
+        const fs::path out_p = dir / "c2pa_out.mp4";
+        const fs::path bad_p = dir / "c2pa_bad.mp4";
+        write_vec(in_p, build_case(opt));
+        EXPECT(!pack_file(in_p, out_p, silent));
+        EXPECT(!fs::exists(out_p));
+        EXPECT(verify_equal(in_p, in_p));
+        opt.fil_pad = 0;
+        write_vec(bad_p, build_case(opt));
+        EXPECT(!verify_equal(in_p, bad_p));
+    }
+
+    // 6. c2pa manifest inside adts id3v2 refused, and verifier rejects modified file
+    {
+        auto build_c2pa_adts = [&](const char* mime, std::size_t fil_pad) {
+            const std::size_t mlen = std::strlen(mime);
+            const std::size_t tag_len = mlen + 16u;
+            std::vector<uint8_t> v(10u + tag_len, 0);
+            v[0] = 'I'; v[1] = 'D'; v[2] = '3'; v[3] = 3;
+            v[6] = static_cast<uint8_t>((tag_len >> 21u) & 0x7Fu);
+            v[7] = static_cast<uint8_t>((tag_len >> 14u) & 0x7Fu);
+            v[8] = static_cast<uint8_t>((tag_len >> 7u) & 0x7Fu);
+            v[9] = static_cast<uint8_t>(tag_len & 0x7Fu);
+            std::memcpy(v.data() + 10u, "GEOB", 4);
+            std::memcpy(v.data() + 20u, mime, mlen);
+            append_vec(v, wrap_adts_frame(make_silent_sce_rdb(fil_pad), 3, 1));
+            return v;
+        };
+        for (const char* mime : {"application/c2pa", "application/x-c2pa-manifest-store"}) {
+            const fs::path in_p = dir / "c2pa.aac";
+            const fs::path out_p = dir / "c2pa_out.aac";
+            const fs::path bad_p = dir / "c2pa_bad.aac";
+            write_vec(in_p, build_c2pa_adts(mime, 24));
+            write_vec(bad_p, build_c2pa_adts(mime, 0));
+            EXPECT(!pack_file(in_p, out_p, silent));
+            EXPECT(!fs::exists(out_p));
+            EXPECT(verify_equal(in_p, in_p));
+            EXPECT(!verify_equal(in_p, bad_p));
+        }
+    }
+
+    fs::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1195,6 +1452,7 @@ int main() {
     test_is_ms_mask_present_and_verifier();
     test_isobmff_iloc_hint_verifier_and_inplace_metadata();
     test_parallel_processes_same_folder();
+    test_isobmff_safety_and_c2pa_guards();
     if (g_failures == 0) {
         std::printf("All aacpacker unit tests passed.\n");
         return EXIT_SUCCESS;
