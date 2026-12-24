@@ -34,8 +34,68 @@ struct Box {
     uint64_t end() const { return start + total_size; }
 };
 
+constexpr uint8_t kC2paUuid[16] = {
+    0xD8u, 0xFEu, 0xC3u, 0xD6u, 0x1Bu, 0x0Eu, 0x48u, 0x3Cu,
+    0x92u, 0x97u, 0x58u, 0x28u, 0x87u, 0x7Eu, 0xC4u, 0x81u
+};
+
+enum class UnsafeKind : uint8_t { none, unknown_stco, iloc, offsets, c2pa };
+
 bool is_padding_box(const Box& b) {
     return b.is("free") || b.is("skip") || b.is("wide");
+}
+
+bool is_all_zero_mem(const uint8_t* p, uint64_t len) {
+    for (uint64_t i = 0; i < len; ++i) {
+        if (p[i] != 0u) return false;
+    }
+    return true;
+}
+
+bool is_all_zero_stream(std::ifstream& in, uint64_t start, uint64_t len) {
+    if (len == 0u) return true;
+    in.clear();
+    in.seekg(static_cast<std::streamoff>(start));
+    std::array<uint8_t, 65536> buf{};
+    uint64_t left = len;
+    while (left > 0u) {
+        const std::size_t n = static_cast<std::size_t>(std::min<uint64_t>(left, buf.size()));
+        in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(n));
+        if (!in) return false;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (buf[i] != 0u) return false;
+        }
+        left -= n;
+    }
+    return true;
+}
+
+bool is_zero_padding_mem(const uint8_t* base, uint64_t base_off, const Box& b) {
+    return is_padding_box(b) && is_all_zero_mem(base + (b.payload_start() - base_off), b.payload_size());
+}
+
+bool is_zero_padding_stream(std::ifstream& in, const Box& b) {
+    return is_padding_box(b) && is_all_zero_stream(in, b.payload_start(), b.payload_size());
+}
+
+bool is_c2pa_uuid_stream(std::ifstream& in, const Box& b) {
+    if (!b.is("uuid") || b.payload_size() < 16u) return false;
+    uint8_t u[16]{};
+    in.clear();
+    in.seekg(static_cast<std::streamoff>(b.payload_start()));
+    in.read(reinterpret_cast<char*>(u), 16);
+    return static_cast<bool>(in) && std::memcmp(u, kC2paUuid, 16u) == 0;
+}
+
+const char* unsafe_kind_reason(UnsafeKind kind) {
+    switch (kind) {
+        case UnsafeKind::unknown_stco: return "chunk offset table outside parsed sample table";
+        case UnsafeKind::iloc: return "iloc item offsets";
+        case UnsafeKind::offsets: return "unsupported offset-dependent box (gps/saio/cmov/tfra)";
+        case UnsafeKind::c2pa: return "C2PA manifest";
+        case UnsafeKind::none: break;
+    }
+    return "unsupported container structure";
 }
 
 bool parse_boxes_stream(std::ifstream& in, uint64_t range_start, uint64_t range_end,
@@ -257,6 +317,8 @@ struct TrackInfo {
     std::vector<uint32_t> sample_sizes;
 
     bool co64 = false;
+    bool has_dup_stco = false;
+    uint64_t stco_type_pos = 0;    // absolute file offset of stco/co64 fourcc
     uint64_t stco_entries_rel = 0; // offset inside moov buffer
     std::vector<uint64_t> chunk_offsets;
 
@@ -308,7 +370,7 @@ void collect_moov_padding(const uint8_t* moov_data, uint64_t moov_start,
     if (!parse_boxes_mem(moov_data, moov_start, child_start, parent.end(), children)) return;
 
     for (const auto& c : children) {
-        if (is_padding_box(c)) {
+        if (is_zero_padding_mem(moov_data, moov_start, c)) {
             plan.removed.emplace_back(c.start - moov_start, c.total_size);
             for (const auto& anc : ancestors) {
                 const uint64_t rel = anc.start - moov_start;
@@ -337,64 +399,78 @@ void collect_moov_padding(const uint8_t* moov_data, uint64_t moov_start,
     }
 }
 
-bool meta_has_iloc_mem(const uint8_t* base, uint64_t base_off, const Box& meta) {
-    std::vector<Box> ch;
-    if (meta.payload_size() >= 12u) {
-        const bool ok4 = parse_boxes_mem(base, base_off, meta.payload_start() + 4u, meta.end(), ch);
-        for (const auto& c : ch) {
-            if (c.is("iloc")) return true;
-        }
-        if (ok4) return false;
-    }
-    (void)parse_boxes_mem(base, base_off, meta.payload_start(), meta.end(), ch);
-    for (const auto& c : ch) {
-        if (c.is("iloc")) return true;
-    }
-    return false;
-}
+// scans raw non-mdat bytes for unparsed offset tables, fixed-offset boxes, or c2pa uuids
+UnsafeKind scan_unknown_offsets_mem(const uint8_t* data, std::size_t size,
+                                    uint64_t origin, uint64_t region_end, uint64_t file_size,
+                                    const std::vector<uint64_t>& known_stco) {
+    for (std::size_t i = 4; i + 4u <= size; ++i) {
+        const uint8_t* t = data + i;
+        const uint8_t c0 = *t;
+        if (c0 != 's' && c0 != 'c' && c0 != 'i' && c0 != 'g' && c0 != 't' && c0 != 'u') continue;
+        const auto is = [t](const char (&tag)[5]) { return std::memcmp(t, tag, 4) == 0; };
+        const uint64_t file_pos = origin + i;
+        const uint64_t left = region_end - file_pos;
+        const uint32_t len = read_be32(t - 4);
 
-bool container_has_iloc_mem(const uint8_t* base, uint64_t base_off, const Box& parent, int depth) {
-    if (depth > kMaxBoxDepth) return false;
-    std::vector<Box> children;
-    // inspect all parsed boxes even if a trailing quicktime zero terminator stops parse_boxes_mem
-    (void)parse_boxes_mem(base, base_off, parent.payload_start(), parent.end(), children);
-    for (const auto& c : children) {
-        if (c.is("iloc")) return true;
-        if (c.is("meta")) {
-            if (meta_has_iloc_mem(base, base_off, c)) return true;
-        } else if (c.is("trak") || c.is("udta")) {
-            if (container_has_iloc_mem(base, base_off, c, depth + 1)) return true;
-        }
-    }
-    return false;
-}
-
-bool top_box_has_iloc_stream(std::ifstream& in, const Box& b, int depth) {
-    if (depth > kMaxBoxDepth) return false;
-    if (b.is("iloc")) return true;
-    std::vector<Box> ch;
-    std::string err;
-    if (b.is("meta")) {
-        if (b.payload_size() >= 12u) {
-            const bool ok4 = parse_boxes_stream(in, b.payload_start() + 4u, b.end(), ch, err);
-            for (const auto& c : ch) {
-                if (c.is("iloc")) return true;
+        const bool is_co64 = is("co64");
+        if (is_co64 || is("stco")) {
+            const std::size_t count_off = (len == 1u) ? 16u : 8u;
+            const std::size_t entries_off = count_off + 4u;
+            if (i + entries_off > size) continue;
+            const uint64_t entries_pos = file_pos + entries_off;
+            if (entries_pos > file_size) continue;
+            const uint64_t count = read_be32(t + count_off);
+            const uint64_t width = is_co64 ? 8u : 4u;
+            if (count == 0u || count > (file_size - entries_pos) / width) continue;
+            if (!std::binary_search(known_stco.begin(), known_stco.end(), file_pos)) {
+                return UnsafeKind::unknown_stco;
             }
-            if (ok4) return false;
+        } else if (is("iloc") || is("saio") || is("gps ") || is("gps0") || is("cmov") || is("tfra")) {
+            if (len == 1u) {
+                if (i + 12u > size) continue;
+                const uint64_t len64 = read_be64(t + 4);
+                if (len64 < 16u || len64 - 4u > left) continue;
+            } else if (len != 0u && (len < 8u || len - 4u > left)) {
+                continue;
+            }
+            return is("iloc") ? UnsafeKind::iloc : UnsafeKind::offsets;
+        } else if (is("uuid")) {
+            if (len == 1u) {
+                if (i + 28u > size) continue;
+                const uint64_t len64 = read_be64(t + 4);
+                if (len64 < 32u || len64 - 4u > left) continue;
+                if (std::memcmp(t + 12, kC2paUuid, 16u) == 0) return UnsafeKind::c2pa;
+            } else {
+                if (i + 20u > size) continue;
+                if (len != 0u && (len < 24u || len - 4u > left)) continue;
+                if (std::memcmp(t + 4, kC2paUuid, 16u) == 0) return UnsafeKind::c2pa;
+            }
         }
-        (void)parse_boxes_stream(in, b.payload_start(), b.end(), ch, err);
-        for (const auto& c : ch) {
-            if (c.is("iloc")) return true;
-        }
-        return false;
     }
-    if (b.is("udta")) {
-        (void)parse_boxes_stream(in, b.payload_start(), b.end(), ch, err);
-        for (const auto& c : ch) {
-            if (top_box_has_iloc_stream(in, c, depth + 1)) return true;
+    return UnsafeKind::none;
+}
+
+UnsafeKind scan_unknown_offsets_stream(std::ifstream& in, const Box& b, uint64_t file_size, bool& read_ok) {
+    constexpr std::size_t kOverlap = 36;
+    std::vector<uint8_t> buf;
+    uint64_t pos = b.start;
+    read_ok = true;
+    while (pos < b.end()) {
+        const std::size_t n = static_cast<std::size_t>(std::min<uint64_t>(b.end() - pos, kStreamBufBytes));
+        buf.resize(n);
+        in.clear();
+        in.seekg(static_cast<std::streamoff>(pos));
+        in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(n));
+        if (!in) {
+            read_ok = false;
+            return UnsafeKind::none;
         }
+        const UnsafeKind hit = scan_unknown_offsets_mem(buf.data(), n, pos, b.end(), file_size, {});
+        if (hit != UnsafeKind::none) return hit;
+        if (pos + n >= b.end()) break;
+        pos += n - kOverlap;
     }
-    return false;
+    return UnsafeKind::none;
 }
 
 bool parse_track(const uint8_t* moov_data, uint64_t moov_start, const Box& trak,
@@ -503,6 +579,10 @@ bool parse_track(const uint8_t* moov_data, uint64_t moov_start, const Box& trak,
                         }
                     } else if (sc.is("stco") || sc.is("co64")) {
                         if (plen < 8) { err = "truncated stco/co64"; return false; }
+                        if (tr.stco_type_pos != 0u) {
+                            tr.has_dup_stco = true;
+                            continue;
+                        }
                         const bool is64 = sc.is("co64");
                         const uint32_t cnt = read_be32(sp + 4);
                         const uint64_t width = is64 ? 8u : 4u;
@@ -511,6 +591,7 @@ bool parse_track(const uint8_t* moov_data, uint64_t moov_start, const Box& trak,
                             return false;
                         }
                         tr.co64 = is64;
+                        tr.stco_type_pos = sc.start + 4u;
                         tr.stco_entries_rel = (sc.payload_start() + 8u) - moov_start;
                         tr.chunk_offsets.resize(cnt);
                         for (uint32_t i = 0; i < cnt; ++i) {
@@ -690,11 +771,13 @@ bool pack_isobmff_file(const std::filesystem::path& input,
     int moov_idx = -1;
     std::vector<Box> mdats;
     std::vector<std::size_t> mdat_top_indices;
+    std::vector<uint8_t> top_zero_pad(top.size(), 0);
     bool has_moof = false;
-    bool has_iloc = false;
+    bool has_c2pa = false;
     for (std::size_t i = 0; i < top.size(); ++i) {
-        if (top[i].is("moof")) has_moof = true;
-        else if (top[i].is("moov")) {
+        if (top[i].is("moof") || top[i].is("mfra") || top[i].is("sidx") || top[i].is("ssix")) {
+            has_moof = true;
+        } else if (top[i].is("moov")) {
             if (moov_idx >= 0) {
                 msg.report(MessageLevel::warning, "multiple moov boxes, skipping: " + input.u8string());
                 return false;
@@ -703,17 +786,19 @@ bool pack_isobmff_file(const std::filesystem::path& input,
         } else if (top[i].is("mdat")) {
             mdats.push_back(top[i]);
             mdat_top_indices.push_back(i);
-        } else if (top[i].is("meta") || top[i].is("udta") || top[i].is("iloc")) {
-            if (top_box_has_iloc_stream(in, top[i], 0)) has_iloc = true;
+        } else if (top[i].is("c2pa") || top[i].is("jumb") || is_c2pa_uuid_stream(in, top[i])) {
+            has_c2pa = true;
+        } else if (is_padding_box(top[i])) {
+            top_zero_pad[i] = is_zero_padding_stream(in, top[i]) ? 1u : 0u;
         }
     }
 
     if (has_moof) {
-        msg.report(MessageLevel::warning, "fragmented ISOBMFF (moof), left untouched: " + input.u8string());
+        msg.report(MessageLevel::warning, "fragmented/indexed ISOBMFF (moof/sidx/mfra), left untouched: " + input.u8string());
         return false;
     }
-    if (has_iloc) {
-        msg.report(MessageLevel::warning, "ISOBMFF contains iloc item offsets, skipping: " + input.u8string());
+    if (has_c2pa) {
+        msg.report(MessageLevel::warning, "ISOBMFF contains C2PA manifest, left untouched: " + input.u8string());
         return false;
     }
     if (moov_idx < 0) {
@@ -727,15 +812,11 @@ bool pack_isobmff_file(const std::filesystem::path& input,
     }
 
     std::vector<uint8_t> moov_orig(static_cast<std::size_t>(moov_box.total_size));
+    in.clear();
     in.seekg(static_cast<std::streamoff>(moov_box.start));
     in.read(reinterpret_cast<char*>(moov_orig.data()), static_cast<std::streamsize>(moov_orig.size()));
     if (!in) {
         msg.report(MessageLevel::error, "cannot read moov from " + input.u8string());
-        return false;
-    }
-
-    if (container_has_iloc_mem(moov_orig.data(), moov_box.start, moov_box, 0)) {
-        msg.report(MessageLevel::warning, "ISOBMFF contains iloc item offsets, skipping: " + input.u8string());
         return false;
     }
 
@@ -747,10 +828,22 @@ bool pack_isobmff_file(const std::filesystem::path& input,
 
     std::vector<TrackInfo> tracks;
     for (const auto& mc : moov_children) {
+        if (mc.is("cmov") || mc.is("mvex") || mc.is("rmra")) {
+            msg.report(MessageLevel::warning, "unsupported moov box (cmov/mvex/rmra), skipping: " + input.u8string());
+            return false;
+        }
+        if (mc.is("c2pa") || mc.is("jumb")) {
+            msg.report(MessageLevel::warning, "ISOBMFF contains C2PA manifest, left untouched: " + input.u8string());
+            return false;
+        }
         if (!mc.is("trak")) continue;
         TrackInfo tr;
         if (!parse_track(moov_orig.data(), moov_box.start, mc, tr, err)) {
             msg.report(MessageLevel::warning, "damaged track (" + err + "): " + input.u8string());
+            return false;
+        }
+        if (tr.has_dup_stco) {
+            msg.report(MessageLevel::warning, "multiple stco/co64 boxes in track, skipping: " + input.u8string());
             return false;
         }
         if (tr.external_dref || tr.has_saio || tr.encrypted || tr.is_hint) {
@@ -762,13 +855,45 @@ bool pack_isobmff_file(const std::filesystem::path& input,
         tracks.push_back(std::move(tr));
     }
 
+    // scan all non-mdat bytes that remain for unparsed offset tables, fixed offsets, or c2pa manifests
+    std::vector<uint64_t> known_stco;
+    known_stco.reserve(tracks.size());
+    for (const auto& tr : tracks) {
+        if (tr.stco_type_pos != 0u) known_stco.push_back(tr.stco_type_pos);
+    }
+    std::sort(known_stco.begin(), known_stco.end());
+
+    const UnsafeKind moov_unsafe = scan_unknown_offsets_mem(
+        moov_orig.data(), moov_orig.size(), moov_box.start, moov_box.end(), file_size, known_stco);
+    if (moov_unsafe != UnsafeKind::none) {
+        msg.report(MessageLevel::warning,
+                   std::string("ISOBMFF contains ") + unsafe_kind_reason(moov_unsafe) +
+                   ", left untouched: " + input.u8string());
+        return false;
+    }
+    for (std::size_t i = 0; i < top.size(); ++i) {
+        if (static_cast<int>(i) == moov_idx || top[i].is("mdat") || top_zero_pad[i]) continue;
+        bool read_ok = true;
+        const UnsafeKind top_unsafe = scan_unknown_offsets_stream(in, top[i], file_size, read_ok);
+        if (!read_ok) {
+            msg.report(MessageLevel::error, "cannot read ISOBMFF box from " + input.u8string());
+            return false;
+        }
+        if (top_unsafe != UnsafeKind::none) {
+            msg.report(MessageLevel::warning,
+                       std::string("ISOBMFF contains ") + unsafe_kind_reason(top_unsafe) +
+                       ", left untouched: " + input.u8string());
+            return false;
+        }
+    }
+
     std::vector<ChunkRef> chunks;
     if (!build_track_chunks(tracks, mdats, file_size, chunks, err)) {
         msg.report(MessageLevel::warning, "unsupported ISOBMFF layout (" + err + "): " + input.u8string());
         return false;
     }
 
-    // plan padding stripping inside moov and at top level
+    // plan zero-only padding stripping inside moov and at top level
     MoovStripPlan moov_plan;
     uint64_t mp4_pad_bytes = 0;
     std::vector<uint8_t> strip_top(top.size(), 0);
@@ -778,9 +903,7 @@ bool pack_isobmff_file(const std::filesystem::path& input,
                              ancestors, moov_plan, 0);
         moov_plan.finalize();
         for (const auto& [_, len] : moov_plan.removed) mp4_pad_bytes += len;
-        for (std::size_t i = 0; i < top.size(); ++i) {
-            if (is_padding_box(top[i])) strip_top[i] = 1;
-        }
+        strip_top = top_zero_pad;
         // never strip top[0] if doing so would expose an unrecognized leading box type
         if (!top.empty() && strip_top[0]) {
             std::size_t first_kept = 0;
@@ -1127,12 +1250,14 @@ bool verify_isobmff_equal(const std::filesystem::path& a,
         std::ifstream in;
         uint64_t file_size = 0;
         std::vector<Box> top;
+        std::vector<uint8_t> top_zero_pad;
         Box moov_box;
         std::vector<uint8_t> moov_buf;
         std::vector<Box> mdats;
         std::vector<TrackInfo> tracks;
         std::vector<ChunkRef> chunks;
-        bool has_iloc = false;
+        bool has_unsafe_offsets = false;
+        bool has_c2pa = false;
     };
 
     auto load = [&](const std::filesystem::path& p, ParsedIso& out) -> bool {
@@ -1145,39 +1270,71 @@ bool verify_isobmff_equal(const std::filesystem::path& a,
 
         std::string err;
         if (!parse_boxes_stream(out.in, 0, out.file_size, out.top, err)) return false;
+        out.top_zero_pad.assign(out.top.size(), 0);
         int moov_idx = -1;
         for (std::size_t i = 0; i < out.top.size(); ++i) {
             if (out.top[i].is("moof")) return false;
-            if (out.top[i].is("moov")) {
+            if (out.top[i].is("mfra") || out.top[i].is("sidx") || out.top[i].is("ssix")) {
+                out.has_unsafe_offsets = true;
+            } else if (out.top[i].is("moov")) {
                 if (moov_idx >= 0) return false;
                 moov_idx = static_cast<int>(i);
             } else if (out.top[i].is("mdat")) {
                 out.mdats.push_back(out.top[i]);
-            } else if (out.top[i].is("meta") || out.top[i].is("udta") || out.top[i].is("iloc")) {
-                if (top_box_has_iloc_stream(out.in, out.top[i], 0)) out.has_iloc = true;
+            } else if (out.top[i].is("c2pa") || out.top[i].is("jumb") || is_c2pa_uuid_stream(out.in, out.top[i])) {
+                out.has_c2pa = true;
+            } else if (is_padding_box(out.top[i])) {
+                out.top_zero_pad[i] = is_zero_padding_stream(out.in, out.top[i]) ? 1u : 0u;
             }
         }
         if (moov_idx < 0 || out.top[static_cast<std::size_t>(moov_idx)].total_size > kMaxMoovBytes) return false;
         out.moov_box = out.top[static_cast<std::size_t>(moov_idx)];
         out.moov_buf.resize(static_cast<std::size_t>(out.moov_box.total_size));
+        out.in.clear();
         out.in.seekg(static_cast<std::streamoff>(out.moov_box.start));
         out.in.read(reinterpret_cast<char*>(out.moov_buf.data()),
                     static_cast<std::streamsize>(out.moov_buf.size()));
         if (!out.in) return false;
-        if (container_has_iloc_mem(out.moov_buf.data(), out.moov_box.start, out.moov_box, 0)) {
-            out.has_iloc = true;
-        }
         std::vector<Box> mc;
         if (!parse_boxes_mem(out.moov_buf.data(), out.moov_box.start,
                              out.moov_box.payload_start(), out.moov_box.end(), mc)) {
             return false;
         }
         for (const auto& c : mc) {
+            if (c.is("cmov") || c.is("mvex") || c.is("rmra")) {
+                out.has_unsafe_offsets = true;
+                continue;
+            }
+            if (c.is("c2pa") || c.is("jumb")) {
+                out.has_c2pa = true;
+                continue;
+            }
             if (!c.is("trak")) continue;
             TrackInfo tr;
             if (!parse_track(out.moov_buf.data(), out.moov_box.start, c, tr, err)) return false;
+            if (tr.has_dup_stco || tr.has_saio) out.has_unsafe_offsets = true;
             if (tr.is_aac && (tr.const_sample_size > 0u || tr.has_stz2)) tr.is_aac = false;
             out.tracks.push_back(std::move(tr));
+        }
+
+        std::vector<uint64_t> known_stco;
+        known_stco.reserve(out.tracks.size());
+        for (const auto& tr : out.tracks) {
+            if (tr.stco_type_pos != 0u) known_stco.push_back(tr.stco_type_pos);
+        }
+        std::sort(known_stco.begin(), known_stco.end());
+        auto record_unsafe = [&](UnsafeKind k) {
+            if (k == UnsafeKind::c2pa) out.has_c2pa = true;
+            else if (k != UnsafeKind::none) out.has_unsafe_offsets = true;
+        };
+        record_unsafe(scan_unknown_offsets_mem(
+            out.moov_buf.data(), out.moov_buf.size(), out.moov_box.start, out.moov_box.end(),
+            out.file_size, known_stco));
+        for (std::size_t i = 0; i < out.top.size(); ++i) {
+            if (static_cast<int>(i) == moov_idx || out.top[i].is("mdat") || out.top_zero_pad[i]) continue;
+            bool read_ok = true;
+            record_unsafe(scan_unknown_offsets_stream(out.in, out.top[i], out.file_size, read_ok));
+            if (!read_ok) return false;
         }
         return build_track_chunks(out.tracks, out.mdats, out.file_size, out.chunks, err);
     };
@@ -1248,15 +1405,15 @@ bool verify_isobmff_equal(const std::filesystem::path& a,
         return true;
     }
 
-    // if files differ, iloc absolute offsets are not tracked/updated
-    if (pa.has_iloc || pb.has_iloc) return false;
+    // if files differ, untracked offsets or c2pa signatures cannot be verified as preserved
+    if (pa.has_unsafe_offsets || pb.has_unsafe_offsets || pa.has_c2pa || pb.has_c2pa) return false;
 
     if (pa.tracks.size() != pb.tracks.size() || pa.mdats.size() != pb.mdats.size()) return false;
 
-    // compare all non-padding top-level boxes (except moov/mdat checked in detail below)
+    // compare all non-zero-padding top-level boxes (except moov/mdat checked in detail below)
     std::vector<std::size_t> top_a, top_b;
-    for (std::size_t i = 0; i < pa.top.size(); ++i) if (!is_padding_box(pa.top[i])) top_a.push_back(i);
-    for (std::size_t i = 0; i < pb.top.size(); ++i) if (!is_padding_box(pb.top[i])) top_b.push_back(i);
+    for (std::size_t i = 0; i < pa.top.size(); ++i) if (!pa.top_zero_pad[i]) top_a.push_back(i);
+    for (std::size_t i = 0; i < pb.top.size(); ++i) if (!pb.top_zero_pad[i]) top_b.push_back(i);
     if (top_a.size() != top_b.size()) return false;
     for (std::size_t i = 0; i < top_a.size(); ++i) {
         const Box& bxa = pa.top[top_a[i]];
