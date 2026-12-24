@@ -543,6 +543,16 @@ struct CrcRegion {
     std::size_t max_bits = 0; // 0 = full region
 };
 
+// extension types 0 and 1 are padding only with their standard filler: some encoders write
+// version strings there (e.g. libfaac, which decoders use to skip priming samples)
+bool is_padding_fill(const std::vector<uint8_t>& bytes) {
+    if (bytes.empty()) return true;
+    if (bytes[0] != 0x00u && bytes[0] != 0x10u) return false;
+    const uint8_t filler = (bytes[0] == 0x10u) ? 0xA5u : 0x00u;
+    return std::all_of(bytes.begin() + 1, bytes.end(),
+                       [filler](uint8_t b) { return b == filler || b == 0u; });
+}
+
 bool parse_raw_data_block(BitReader& br, std::vector<Element>& elems, int sf_idx,
                           std::vector<CrcRegion>* crc_regions = nullptr) {
     elems.clear();
@@ -622,12 +632,7 @@ bool parse_raw_data_block(BitReader& br, std::vector<Element>& elems, int sf_idx
                 el.fil_bytes[static_cast<std::size_t>(i)] = static_cast<uint8_t>(br.read(8));
             }
             if (br.error) return false;
-            if (cnt == 0) {
-                el.fil_is_pure_padding = true;
-            } else {
-                const uint8_t ext_type = static_cast<uint8_t>((static_cast<unsigned>(el.fil_bytes[0]) >> 4u) & 0xFu);
-                el.fil_is_pure_padding = (ext_type == 0x0u || ext_type == 0x1u);
-            }
+            el.fil_is_pure_padding = is_padding_fill(el.fil_bytes);
             elems.push_back(std::move(el));
         } else {
             return false;
