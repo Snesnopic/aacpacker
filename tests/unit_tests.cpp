@@ -1437,6 +1437,90 @@ void test_isobmff_safety_and_c2pa_guards() {
     fs::remove_all(dir, ec);
 }
 
+void test_fil_encoder_signature_preservation() {
+    auto make_sce_with_fils = [](const std::vector<std::vector<uint8_t>>& fils) {
+        BitWriter bw;
+        bw.write(0, 3);    // id_sce
+        bw.write(0, 4);    // tag
+        bw.write(128, 8);  // global_gain
+        bw.write1(0);      // reserved
+        bw.write(0, 2);    // only_long
+        bw.write1(0);      // window_shape
+        bw.write(0, 6);    // max_sfb = 0
+        bw.write1(0);      // predictor_present
+        bw.write1(0);      // pulse_present
+        bw.write1(0);      // tns_present
+        bw.write1(0);      // gain_control_present
+        for (const auto& payload : fils) {
+            bw.write(6, 3); // id_fil
+            const std::size_t n = payload.size();
+            if (n >= 15u) {
+                bw.write(15, 4);
+                bw.write(static_cast<uint32_t>(n - 14u), 8);
+            } else {
+                bw.write(static_cast<uint32_t>(n), 4);
+            }
+            for (uint8_t b : payload) bw.write(b, 8);
+        }
+        bw.write(7, 3); // id_end
+        bw.align_byte();
+        return bw.buf;
+    };
+
+    // ext_type 0 (0x00) carrying encoder string "libfaac 1.28" plus standard padding fil elements
+    const std::vector<uint8_t> faac_sig = {
+        0x00u, 0x00u, 'l','i','b','f','a','a','c',' ','1','.','2','8', 0x00u
+    };
+    const std::vector<uint8_t> pad_ext1 = {0x10u, 0xA5u, 0xA5u, 0xA5u, 0xA5u, 0x00u, 0xA5u};
+    const std::vector<uint8_t> pad_ext0(8, 0x00u);
+    const std::vector<uint8_t> text_ext1 = {0x10u, 'L','a','v','c'};
+    const std::vector<uint8_t> nonzero_nibble = {0x05u, 0x00u, 0x00u};
+
+    const auto orig_rdb = make_sce_with_fils({faac_sig, pad_ext1, pad_ext0});
+    const auto expected_rdb = make_sce_with_fils({faac_sig});
+    const auto stripped_rdb = make_sce_with_fils({});
+
+    const FrameResult fr = pack_frame(orig_rdb.data(), orig_rdb.size(), 3, Config{});
+    EXPECT(fr.parsed);
+    EXPECT(fr.shrunk);
+    EXPECT(fr.verified);
+    EXPECT(fr.data == expected_rdb);
+    EXPECT(verify_frame_equal(orig_rdb.data(), orig_rdb.size(), fr.data.data(), fr.data.size(), 3));
+    EXPECT(!verify_frame_equal(orig_rdb.data(), orig_rdb.size(), stripped_rdb.data(), stripped_rdb.size(), 3));
+
+    // non-filler ext_type 1 payload and non-zero low nibble on ext_type 0 must also stay
+    const auto misc_orig = make_sce_with_fils({text_ext1, nonzero_nibble, pad_ext1});
+    const auto misc_expected = make_sce_with_fils({text_ext1, nonzero_nibble});
+    const FrameResult fr_misc = pack_frame(misc_orig.data(), misc_orig.size(), 3, Config{});
+    EXPECT(fr_misc.parsed);
+    EXPECT(fr_misc.shrunk);
+    EXPECT(fr_misc.data == misc_expected);
+    EXPECT(!verify_frame_equal(misc_orig.data(), misc_orig.size(), stripped_rdb.data(), stripped_rdb.size(), 3));
+
+    // end-to-end adts file check with verify_equal
+    const fs::path dir = fs::temp_directory_path() / "aacpacker_fil_sig";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    const fs::path in_p = dir / "sig_in.aac";
+    const fs::path out_p = dir / "sig_out.aac";
+    const fs::path bad_p = dir / "sig_bad.aac";
+    auto write_adts = [](const fs::path& p, const std::vector<uint8_t>& rdb) {
+        const auto frame = wrap_adts_frame(rdb, 3, 1);
+        std::ofstream o(p, std::ios::binary | std::ios::trunc);
+        o.write(reinterpret_cast<const char*>(frame.data()), static_cast<std::streamsize>(frame.size()));
+    };
+    write_adts(in_p, orig_rdb);
+    write_adts(bad_p, stripped_rdb);
+
+    EXPECT(pack_file(in_p, out_p, Config{}));
+    EXPECT(fs::file_size(out_p) < fs::file_size(in_p));
+    EXPECT(verify_equal(in_p, out_p));
+    EXPECT(!verify_equal(in_p, bad_p));
+
+    fs::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1453,6 +1537,7 @@ int main() {
     test_isobmff_iloc_hint_verifier_and_inplace_metadata();
     test_parallel_processes_same_folder();
     test_isobmff_safety_and_c2pa_guards();
+    test_fil_encoder_signature_preservation();
     if (g_failures == 0) {
         std::printf("All aacpacker unit tests passed.\n");
         return EXIT_SUCCESS;
