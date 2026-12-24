@@ -52,6 +52,24 @@ std::size_t skip_id3v2(const uint8_t* data, std::size_t size) {
     return pos;
 }
 
+bool id3v2_has_c2pa(const uint8_t* data, std::size_t head_tag_end) {
+    if (head_tag_end < 16u) return false;
+    static constexpr const char* kNeedles[] = {
+        "application/c2pa",
+        "application/x-c2pa-manifest-store"
+    };
+    for (const char* needle : kNeedles) {
+        const std::size_t nlen = std::strlen(needle);
+        if (nlen > head_tag_end) continue;
+        for (std::size_t i = 0; i + nlen <= head_tag_end; ++i) {
+            if (data[i] == static_cast<uint8_t>('a') && std::memcmp(data + i, needle, nlen) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 std::size_t find_tail_tags(const uint8_t* data, std::size_t audio_start, std::size_t size) {
     std::size_t end = size;
     // id3v1 (128 bytes starting with "TAG")
@@ -245,6 +263,10 @@ bool pack_adts_file(const std::filesystem::path& input,
         msg.report(MessageLevel::warning, "damaged ADTS (" + err + "): " + input.u8string());
         return false;
     }
+    if (id3v2_has_c2pa(data.data(), layout.head_tag_end)) {
+        msg.report(MessageLevel::warning, "ADTS contains C2PA manifest in ID3v2, left untouched: " + input.u8string());
+        return false;
+    }
 
     const std::size_t n_frames = layout.frames.size();
     std::vector<std::vector<uint8_t>> out_frames(n_frames);
@@ -389,6 +411,12 @@ bool verify_adts_equal(const std::filesystem::path& a,
     std::string ea, eb;
     if (!scan_adts_buffer(da.data(), da.size(), la, ea) ||
         !scan_adts_buffer(db.data(), db.size(), lb, eb)) {
+        return false;
+    }
+    if (da.size() == db.size() && (da.empty() || std::memcmp(da.data(), db.data(), da.size()) == 0)) {
+        return true;
+    }
+    if (id3v2_has_c2pa(da.data(), la.head_tag_end) || id3v2_has_c2pa(db.data(), lb.head_tag_end)) {
         return false;
     }
     if (la.head_tag_end != lb.head_tag_end ||
