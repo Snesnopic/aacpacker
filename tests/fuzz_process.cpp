@@ -60,7 +60,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, std::size_t size) {
         o.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
     }
     if (aacpacker::pack_file(in_p, out_p, cfg)) {
-        if (!aacpacker::verify_equal(in_p, out_p, cfg.on_message)) {
+        if (!aacpacker::verify_equal(in_p, out_p, cfg)) {
             std::abort();
         }
     }
@@ -68,7 +68,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, std::size_t size) {
         aacpacker::Config strip_cfg = cfg;
         strip_cfg.keep_crc = false;
         if (aacpacker::pack_file(in_p, out_p, strip_cfg)) {
-            if (!aacpacker::verify_equal(in_p, out_p, strip_cfg.on_message)) {
+            if (!aacpacker::verify_equal(in_p, out_p, strip_cfg)) {
                 std::abort();
             }
         }

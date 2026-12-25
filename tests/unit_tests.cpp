@@ -1521,6 +1521,182 @@ void test_fil_encoder_signature_preservation() {
     fs::remove_all(dir, ec);
 }
 
+void test_parallel_verify_equal() {
+    const fs::path dir = fs::temp_directory_path() / "aacpacker_parallel_verify";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+
+    auto write_vec = [](const fs::path& p, const std::vector<uint8_t>& v) {
+        std::ofstream o(p, std::ios::binary | std::ios::trunc);
+        o.write(reinterpret_cast<const char*>(v.data()), static_cast<std::streamsize>(v.size()));
+    };
+
+    const auto good_rdb = make_pns_sce_rdb(120, 135, 256);
+    const auto bad_rdb = make_pns_sce_rdb(120, 136, 256);
+    const auto good_packed_fr = pack_frame(good_rdb.data(), good_rdb.size(), 3, Config{});
+    EXPECT(good_packed_fr.parsed && good_packed_fr.verified);
+
+    const std::thread::id owner = std::this_thread::get_id();
+    std::atomic<int> pf_calls{0};
+    std::atomic<int> bad_msg_thread{0};
+    Config vcfg;
+    vcfg.parallel_for = [&](std::size_t n, const std::function<void(std::size_t)>& body) {
+        pf_calls.fetch_add(1, std::memory_order_relaxed);
+        const std::size_t n_threads = std::min<std::size_t>(4u, n);
+        std::atomic<std::size_t> next{0};
+        std::vector<std::thread> workers;
+        workers.reserve(n_threads);
+        for (std::size_t t = 0; t < n_threads; ++t) {
+            workers.emplace_back([&]() {
+                while (true) {
+                    const std::size_t idx = next.fetch_add(1u, std::memory_order_relaxed);
+                    if (idx >= n) break;
+                    body(idx);
+                }
+            });
+        }
+        for (auto& w : workers) w.join();
+    };
+    vcfg.on_message = [&](MessageLevel, std::string_view) {
+        if (std::this_thread::get_id() != owner) bad_msg_thread.fetch_add(1, std::memory_order_relaxed);
+    };
+
+    // 1. adts: verify good multi-window stream and reject single mutated frame at start/middle/end
+    {
+        constexpr std::size_t kFrames = 8400; // crosses the 8192-frame streaming window boundary
+        const auto good_frame = wrap_adts_frame(good_rdb, 3, 1);
+        const auto bad_frame = wrap_adts_frame(bad_rdb, 3, 1);
+        const auto packed_frame = wrap_adts_frame(good_packed_fr.data, 3, 1);
+
+        auto build_adts = [&](const std::vector<uint8_t>& base_frame, std::size_t mutate_idx) {
+            std::vector<uint8_t> out;
+            out.reserve(kFrames * base_frame.size());
+            for (std::size_t i = 0; i < kFrames; ++i) {
+                append_vec(out, (i == mutate_idx) ? bad_frame : base_frame);
+            }
+            return out;
+        };
+
+        const fs::path orig_p = dir / "par_orig.aac";
+        const fs::path packed_p = dir / "par_packed.aac";
+        write_vec(orig_p, build_adts(good_frame, kFrames));
+        EXPECT(pack_file(orig_p, packed_p, vcfg));
+
+        pf_calls.store(0);
+        EXPECT(verify_equal(orig_p, packed_p, vcfg));
+        EXPECT(pf_calls.load() >= 2);
+        EXPECT(bad_msg_thread.load() == 0);
+        // legacy overloads must remain unambiguous and pass
+        EXPECT(verify_equal(orig_p, packed_p));
+        EXPECT(verify_equal(orig_p, packed_p, MessageSink([](MessageLevel, std::string_view) {})));
+
+        for (std::size_t pos : {std::size_t{0}, kFrames / 2u, kFrames - 1u}) {
+            const fs::path mut_p = dir / ("par_mut_" + std::to_string(pos) + ".aac");
+            write_vec(mut_p, build_adts(packed_frame, pos));
+            pf_calls.store(0);
+            EXPECT(!verify_equal(orig_p, mut_p, vcfg));
+            EXPECT(pf_calls.load() >= 1);
+        }
+    }
+
+    // 2. isobmff: multi-chunk m4a verified with external parallel_for, rejecting start/middle/end mutations
+    {
+        constexpr std::size_t kChunks = 12;
+        constexpr std::size_t kPerChunk = 60;
+        constexpr std::size_t kSamples = kChunks * kPerChunk;
+        auto put_be16 = [](uint8_t* p, uint16_t v) {
+            p[0] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+            p[1] = static_cast<uint8_t>(v & 0xFFu);
+        };
+
+        auto build_m4a_n = [&](const std::vector<uint8_t>& base_rdb, std::size_t mutate_idx) {
+            const auto ftyp = make_box("ftyp", {'M','4','A',' ', 0,0,0,0, 'M','4','A',' ','i','s','o','m'});
+            const uint64_t mdat_data_off = ftyp.size() + 8u;
+            std::vector<uint8_t> mdat_p;
+            std::vector<uint32_t> sizes(kSamples, 0);
+            std::vector<uint32_t> offsets(kChunks, 0);
+            for (std::size_t c = 0; c < kChunks; ++c) {
+                offsets[c] = static_cast<uint32_t>(mdat_data_off + mdat_p.size());
+                for (std::size_t k = 0; k < kPerChunk; ++k) {
+                    const std::size_t idx = c * kPerChunk + k;
+                    const auto& rdb = (idx == mutate_idx) ? bad_rdb : base_rdb;
+                    sizes[idx] = static_cast<uint32_t>(rdb.size());
+                    append_vec(mdat_p, rdb);
+                }
+            }
+            const auto mdat = make_box("mdat", mdat_p);
+
+            const std::vector<uint8_t> esds_p = {
+                0,0,0,0, 0x03, 0x19, 0x00,0x01, 0x00,
+                0x04, 0x11, 0x40, 0x15, 0,0,0, 0,0,0,0, 0,0,0,0,
+                0x05, 0x02, 0x11, 0x88, 0x06, 0x01, 0x02
+            };
+            std::vector<uint8_t> mp4a_p(28, 0);
+            put_be16(mp4a_p.data() + 6, 1u);
+            put_be16(mp4a_p.data() + 16, 1u);
+            put_be16(mp4a_p.data() + 18, 16u);
+            write_be32(mp4a_p.data() + 24, 48000u << 16u);
+            append_vec(mp4a_p, make_box("esds", esds_p));
+            std::vector<uint8_t> stsd_p(8, 0);
+            write_be32(stsd_p.data() + 4, 1u);
+            append_vec(stsd_p, make_box("mp4a", mp4a_p));
+
+            std::vector<uint8_t> stsz_p(12u + 4u * kSamples, 0);
+            write_be32(stsz_p.data() + 8, static_cast<uint32_t>(kSamples));
+            for (std::size_t i = 0; i < kSamples; ++i) {
+                write_be32(stsz_p.data() + 12u + i * 4u, sizes[i]);
+            }
+
+            std::vector<uint8_t> stsc_p(20, 0);
+            write_be32(stsc_p.data() + 4, 1u);
+            write_be32(stsc_p.data() + 8, 1u);
+            write_be32(stsc_p.data() + 12, static_cast<uint32_t>(kPerChunk));
+            write_be32(stsc_p.data() + 16, 1u);
+
+            std::vector<uint8_t> stco_p(8u + 4u * kChunks, 0);
+            write_be32(stco_p.data() + 4, static_cast<uint32_t>(kChunks));
+            for (std::size_t c = 0; c < kChunks; ++c) {
+                write_be32(stco_p.data() + 8u + c * 4u, offsets[c]);
+            }
+
+            std::vector<uint8_t> stbl_p;
+            append_vec(stbl_p, make_box("stsd", stsd_p));
+            append_vec(stbl_p, make_box("stsz", stsz_p));
+            append_vec(stbl_p, make_box("stsc", stsc_p));
+            append_vec(stbl_p, make_box("stco", stco_p));
+            const auto moov = make_box("moov", make_box("trak", make_box("mdia", make_box("minf", make_box("stbl", stbl_p)))));
+
+            std::vector<uint8_t> file;
+            append_vec(file, ftyp);
+            append_vec(file, mdat);
+            append_vec(file, moov);
+            return file;
+        };
+
+        const fs::path orig_p = dir / "par_orig.m4a";
+        const fs::path packed_p = dir / "par_packed.m4a";
+        write_vec(orig_p, build_m4a_n(good_rdb, kSamples));
+        EXPECT(pack_file(orig_p, packed_p, vcfg));
+
+        pf_calls.store(0);
+        EXPECT(verify_equal(orig_p, packed_p, vcfg));
+        EXPECT(pf_calls.load() >= 1);
+        EXPECT(bad_msg_thread.load() == 0);
+        EXPECT(verify_equal(orig_p, packed_p));
+
+        for (std::size_t pos : {std::size_t{0}, kSamples / 2u, kSamples - 1u}) {
+            const fs::path mut_p = dir / ("par_mut_" + std::to_string(pos) + ".m4a");
+            write_vec(mut_p, build_m4a_n(good_packed_fr.data, pos));
+            pf_calls.store(0);
+            EXPECT(!verify_equal(orig_p, mut_p, vcfg));
+            EXPECT(pf_calls.load() >= 1);
+        }
+    }
+
+    fs::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1538,6 +1714,7 @@ int main() {
     test_parallel_processes_same_folder();
     test_isobmff_safety_and_c2pa_guards();
     test_fil_encoder_signature_preservation();
+    test_parallel_verify_equal();
     if (g_failures == 0) {
         std::printf("All aacpacker unit tests passed.\n");
         return EXIT_SUCCESS;
