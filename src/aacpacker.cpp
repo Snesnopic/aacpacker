@@ -32,20 +32,28 @@ bool pack_file(const std::filesystem::path& input,
 
 bool verify_equal(const std::filesystem::path& a,
                   const std::filesystem::path& b,
-                  MessageSink on_message) {
-    detail::Messages msg(std::move(on_message), false);
+                  const Config& cfg) {
+    detail::Messages msg(cfg.on_message, cfg.verbose);
     const ContainerFormat fa = detect_format(a);
     const ContainerFormat fb = detect_format(b);
     bool ok = false;
     if (fa != fb || fa == ContainerFormat::unknown) {
         ok = false;
     } else if (fa == ContainerFormat::isobmff) {
-        ok = detail::verify_isobmff_equal(a, b, msg);
+        ok = detail::verify_isobmff_equal(a, b, cfg, msg);
     } else if (fa == ContainerFormat::adts) {
-        ok = detail::verify_adts_equal(a, b, msg);
+        ok = detail::verify_adts_equal(a, b, cfg, msg);
     }
     msg.flush();
     return ok;
+}
+
+bool verify_equal(const std::filesystem::path& a,
+                  const std::filesystem::path& b,
+                  MessageSink on_message) {
+    Config cfg;
+    cfg.on_message = std::move(on_message);
+    return verify_equal(a, b, cfg);
 }
 
 } // namespace aacpacker

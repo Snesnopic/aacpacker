@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -1245,6 +1246,7 @@ bool pack_isobmff_file(const std::filesystem::path& input,
 
 bool verify_isobmff_equal(const std::filesystem::path& a,
                           const std::filesystem::path& b,
+                          const Config& cfg,
                           Messages& msg) {
     struct ParsedIso {
         std::ifstream in;
@@ -1471,8 +1473,6 @@ bool verify_isobmff_equal(const std::filesystem::path& a,
         }
     }
 
-    std::vector<uint8_t> sa_buf, sb_buf;
-
     for (std::size_t ti = 0; ti < pa.tracks.size(); ++ti) {
         const auto& ta = pa.tracks[ti];
         const auto& tb = pb.tracks[ti];
@@ -1489,40 +1489,129 @@ bool verify_isobmff_equal(const std::filesystem::path& a,
         for (const auto& c : pa.chunks) if (c.track_idx == ti) ca[c.chunk_idx] = &c;
         for (const auto& c : pb.chunks) if (c.track_idx == ti) cb[c.chunk_idx] = &c;
 
-        for (std::size_t ci = 0; ci < ca.size(); ++ci) {
-            if (!ca[ci] || !cb[ci] || ca[ci]->sample_count != cb[ci]->sample_count) return false;
-            if (!ta.is_aac) {
+        if (!ta.is_aac) {
+            for (std::size_t ci = 0; ci < ca.size(); ++ci) {
+                if (!ca[ci] || !cb[ci] || ca[ci]->sample_count != cb[ci]->sample_count) return false;
                 if (ca[ci]->orig_size != cb[ci]->orig_size) return false;
                 if (!stream_compare_range(pa.in, ca[ci]->orig_offset, pb.in, cb[ci]->orig_offset,
                                           ca[ci]->orig_size, ba, bb)) {
                     return false;
                 }
-            } else {
-                uint64_t oa = ca[ci]->orig_offset;
-                uint64_t ob = cb[ci]->orig_offset;
-                for (uint32_t k = 0; k < ca[ci]->sample_count; ++k) {
+            }
+            continue;
+        }
+
+        constexpr std::size_t kWindowSamples = 8192;
+        constexpr std::size_t kMaxSlabBytes = 8u * 1024u * 1024u;
+        constexpr std::size_t kSubBatch = 128;
+        struct SampleSpan {
+            std::size_t off_a = 0;
+            uint32_t len_a = 0;
+            std::size_t off_b = 0;
+            uint32_t len_b = 0;
+        };
+        std::vector<SampleSpan> batch;
+        std::vector<uint8_t> slab_a;
+        std::vector<uint8_t> slab_b;
+        batch.reserve(kWindowSamples);
+
+        auto flush_batch = [&]() -> bool {
+            if (batch.empty()) return true;
+            const std::size_t n_sub = (batch.size() + kSubBatch - 1u) / kSubBatch;
+            std::atomic<bool> ok{true};
+            run_parallel(n_sub, cfg, [&](std::size_t b_idx) {
+                if (!ok.load(std::memory_order_relaxed)) return;
+                const std::size_t lo = b_idx * kSubBatch;
+                const std::size_t hi = std::min(lo + kSubBatch, batch.size());
+                for (std::size_t i = lo; i < hi; ++i) {
+                    if (!ok.load(std::memory_order_relaxed)) return;
+                    const auto& sp = batch[i];
+                    if (!verify_frame_equal(slab_a.data() + sp.off_a, sp.len_a,
+                                            slab_b.data() + sp.off_b, sp.len_b, ta.sf_idx)) {
+                        ok.store(false, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            });
+            batch.clear();
+            slab_a.clear();
+            slab_b.clear();
+            return ok.load(std::memory_order_relaxed);
+        };
+
+        for (std::size_t ci = 0; ci < ca.size(); ++ci) {
+            if (!ca[ci] || !cb[ci] || ca[ci]->sample_count != cb[ci]->sample_count) return false;
+            uint64_t oa = ca[ci]->orig_offset;
+            uint64_t ob = cb[ci]->orig_offset;
+            uint32_t k = 0;
+            while (k < ca[ci]->sample_count) {
+                const uint32_t k_start = k;
+                uint64_t bytes_a = 0;
+                uint64_t bytes_b = 0;
+                while (k < ca[ci]->sample_count) {
                     const uint32_t sidx = ca[ci]->first_sample + k;
                     const uint32_t sza = ta.sample_sizes[sidx];
                     const uint32_t szb = tb.sample_sizes[sidx];
-                    sa_buf.resize(sza);
-                    sb_buf.resize(szb);
-                    if (sza > 0u) {
-                        pa.in.seekg(static_cast<std::streamoff>(oa));
-                        pa.in.read(reinterpret_cast<char*>(sa_buf.data()), static_cast<std::streamsize>(sza));
+                    if (!batch.empty() &&
+                        (batch.size() + static_cast<std::size_t>(k - k_start) >= kWindowSamples ||
+                         slab_a.size() + bytes_a + sza > kMaxSlabBytes ||
+                         slab_b.size() + bytes_b + szb > kMaxSlabBytes)) {
+                        break;
                     }
-                    if (szb > 0u) {
-                        pb.in.seekg(static_cast<std::streamoff>(ob));
-                        pb.in.read(reinterpret_cast<char*>(sb_buf.data()), static_cast<std::streamsize>(szb));
+                    if (k > k_start &&
+                        (static_cast<std::size_t>(k - k_start) >= kWindowSamples ||
+                         bytes_a + sza > kMaxSlabBytes ||
+                         bytes_b + szb > kMaxSlabBytes)) {
+                        break;
                     }
-                    if (!pa.in || !pb.in) return false;
-                    if (!verify_frame_equal(sa_buf.data(), sza, sb_buf.data(), szb, ta.sf_idx)) {
-                        return false;
-                    }
-                    oa += sza;
-                    ob += szb;
+                    bytes_a += sza;
+                    bytes_b += szb;
+                    ++k;
+                }
+                if (k == k_start) {
+                    if (!flush_batch()) return false;
+                    continue;
+                }
+
+                const std::size_t base_a = slab_a.size();
+                const std::size_t base_b = slab_b.size();
+                if (bytes_a > 0u) {
+                    slab_a.resize(base_a + static_cast<std::size_t>(bytes_a));
+                    pa.in.clear();
+                    pa.in.seekg(static_cast<std::streamoff>(oa));
+                    pa.in.read(reinterpret_cast<char*>(slab_a.data() + base_a),
+                               static_cast<std::streamsize>(bytes_a));
+                    if (!pa.in) return false;
+                }
+                if (bytes_b > 0u) {
+                    slab_b.resize(base_b + static_cast<std::size_t>(bytes_b));
+                    pb.in.clear();
+                    pb.in.seekg(static_cast<std::streamoff>(ob));
+                    pb.in.read(reinterpret_cast<char*>(slab_b.data() + base_b),
+                               static_cast<std::streamsize>(bytes_b));
+                    if (!pb.in) return false;
+                }
+                std::size_t cur_a = base_a;
+                std::size_t cur_b = base_b;
+                for (uint32_t j = k_start; j < k; ++j) {
+                    const uint32_t sidx = ca[ci]->first_sample + j;
+                    const uint32_t sza = ta.sample_sizes[sidx];
+                    const uint32_t szb = tb.sample_sizes[sidx];
+                    batch.push_back({cur_a, sza, cur_b, szb});
+                    cur_a += sza;
+                    cur_b += szb;
+                }
+                oa += bytes_a;
+                ob += bytes_b;
+
+                if (batch.size() >= kWindowSamples ||
+                    slab_a.size() >= kMaxSlabBytes ||
+                    slab_b.size() >= kMaxSlabBytes) {
+                    if (!flush_batch()) return false;
                 }
             }
         }
+        if (!flush_batch()) return false;
     }
     return true;
 }

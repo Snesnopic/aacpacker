@@ -17,6 +17,7 @@ bool pack_adts_file(const std::filesystem::path& input,
 
 bool verify_adts_equal(const std::filesystem::path& a,
                        const std::filesystem::path& b,
+                       const Config& cfg,
                        Messages& msg);
 
 } // namespace aacpacker::detail

@@ -88,6 +88,10 @@ bool pack_file(const std::filesystem::path& input,
 
 bool verify_equal(const std::filesystem::path& a,
                   const std::filesystem::path& b,
+                  const Config& cfg);
+
+bool verify_equal(const std::filesystem::path& a,
+                  const std::filesystem::path& b,
                   MessageSink on_message = {});
 
 } // namespace aacpacker
