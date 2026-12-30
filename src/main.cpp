@@ -8,7 +8,7 @@
 #include <vector>
 
 #ifndef AACPACKER_VERSION
-#define AACPACKER_VERSION "0.1.0"
+#define AACPACKER_VERSION "1.0.0"
 #endif
 
 namespace {
