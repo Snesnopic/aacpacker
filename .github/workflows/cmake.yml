@@ -187,3 +187,24 @@ jobs:
         run: |
           ctest --test-dir build-asan --output-on-failure
           bash scripts/test_matrix.sh build-asan/bin/aacpacker
+
+  no-arguments:
+    name: run without arguments (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-24.04, windows-2022 ]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        shell: bash
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release --target aacpacker --parallel
+      - name: Run without arguments
+        shell: bash
+        run: |
+          bin=$(find build -type f \( -name aacpacker -o -name aacpacker.exe \) | head -n 1)
+          test -n "$bin"
+          "$bin" < /dev/null

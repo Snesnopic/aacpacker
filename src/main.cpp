@@ -47,6 +47,10 @@ bool to_ascii_flag(const std::filesystem::path& p, std::string& out) {
 }
 
 int run_cli(const std::vector<std::filesystem::path>& args) {
+    if (args.empty()) {
+        print_help();
+        return EXIT_SUCCESS;
+    }
     aacpacker::Config cfg;
     bool verify_mode = false;
     std::vector<std::filesystem::path> pos;
